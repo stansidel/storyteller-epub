@@ -1,0 +1,4 @@
+interface:
+  display_name: "Storyteller EPUB"
+  short_description: "Convert scanned PDFs into reviewed, reflowable EPUBs"
+  default_prompt: "Convert the supplied PDF files into Storyteller-ready EPUBs and review all OCR warnings."
