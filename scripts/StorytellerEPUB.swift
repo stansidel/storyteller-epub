@@ -158,12 +158,15 @@ func cleanSpaces(_ value: String) -> String {
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func slug(_ value: String) -> String {
-    let folded = value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-    let replaced = folded.replacingOccurrences(of: "[^A-Za-z0-9]+", with: "-", options: .regularExpression)
-        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        .lowercased()
-    return replaced.isEmpty ? "book" : replaced
+/// Folder and file name for a book: "Author - Title", or the title alone.
+func bookName(title: String, author: String) -> String {
+    let joined = author.isEmpty ? title : "\(author) - \(title)"
+    let safe = cleanSpaces(joined.replacingOccurrences(of: "[/:\\x00-\\x1F]+", with: " ", options: .regularExpression))
+        .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    // File names are limited to 255 bytes, and suffixes such as ".validation.txt" are added.
+    var name = safe
+    while name.utf8.count > 200 { name.removeLast() }
+    return name.isEmpty ? "book" : name
 }
 
 func html(_ value: String) -> String {
@@ -431,7 +434,8 @@ func process(_ pdfURL: URL, options: Options) throws -> URL {
     let named = splitAuthorTitle(fileName)
     let title = cleanSpaces(options.title ?? named?.title ?? metadataTitle ?? fileName)
     let author = cleanSpaces(options.author ?? named?.author ?? metadataAuthor ?? "")
-    let bookDir = options.output.appendingPathComponent(slug(title))
+    let name = bookName(title: title, author: author)
+    let bookDir = options.output.appendingPathComponent(name)
     let pagesDir = bookDir.appendingPathComponent("pages")
     try FileManager.default.createDirectory(at: pagesDir, withIntermediateDirectories: true)
     if let image = options.coverImage { try saveCustomCover(image, in: bookDir) }
@@ -470,7 +474,7 @@ func process(_ pdfURL: URL, options: Options) throws -> URL {
     }
     let draft = BookDraft(toolVersion: toolVersion, sourcePDF: pdfURL.path, title: title, author: author,
                           language: options.language, createdAt: isoNow(), pages: pages, cover: options.cover, coverPage: options.coverPage, coverTrim: options.coverTrim ? true : nil)
-    let jsonURL = bookDir.appendingPathComponent("\(slug(title)).ocr.json")
+    let jsonURL = bookDir.appendingPathComponent("\(name).ocr.json")
     try writeJSON(draft, to: jsonURL)
     try buildOutputs(draft: draft, jsonURL: jsonURL, bookDir: bookDir)
     return bookDir
@@ -481,6 +485,15 @@ func stylesheet() -> String {
     @charset "UTF-8";
     html{-webkit-text-size-adjust:100%}body{margin:5%;font-family:serif;line-height:1.5;color:#111;background:#fff}main{max-width:42em;margin:0 auto}header{margin:18vh 0 3em;text-align:center;break-after:page;page-break-after:always}h1{margin:0 0 .4em;font-size:2.2em;line-height:1.15}.byline{font-style:italic;text-indent:0}p{margin:0 0 .8em;orphans:2;widows:2}section p+p{text-indent:1.2em}[epub|type~="pagebreak"]{display:block;height:0;overflow:hidden}.cover-page{margin:0;padding:0}.cover{position:relative;width:100%;margin:0 auto;text-align:center}.cover img{display:block;width:100%;height:auto}.cover-title{position:absolute;top:4%;left:6%;right:6%;padding:.7em;color:#2d1607;background:rgba(255,245,214,.86);border-radius:.25em}.cover-title h1{font-size:2em}.cover-title p{margin:0;font-size:1.15em}@media(prefers-color-scheme:dark){body{color:#eee;background:#111}}
     """
+}
+
+/// unzip treats [ ] * ? in an archive's name as wildcards and book names may contain them,
+/// so it is given a temporary copy with a plain name.
+func withPlainCopy<T>(of epub: URL, _ body: (String) throws -> T) throws -> T {
+    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).epub")
+    try FileManager.default.copyItem(at: epub, to: copy)
+    defer { try? FileManager.default.removeItem(at: copy) }
+    return try body(copy.path)
 }
 
 func run(_ executable: String, _ arguments: [String], cwd: URL? = nil) throws {
@@ -643,12 +656,15 @@ func coverSheet(_ root: URL) throws {
     NSColor.gray.setFill(); NSRect(x: 0, y: 0, width: width, height: height).fill()
     for (index, book) in books.enumerated() {
         let x = (index % columns) * cellWidth, y = height - (index / columns + 1) * cellHeight
-        let unzip = Process(), pipe = Pipe()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        unzip.arguments = ["-p", book.appendingPathComponent("\(book.lastPathComponent).epub").path, "EPUB/images/cover.jpg"]
-        unzip.standardOutput = pipe; unzip.standardError = Pipe()
-        try unzip.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile(); unzip.waitUntilExit()
+        let data = try withPlainCopy(of: book.appendingPathComponent("\(book.lastPathComponent).epub")) { path -> Data in
+            let unzip = Process(), pipe = Pipe()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            unzip.arguments = ["-p", path, "EPUB/images/cover.jpg"]
+            unzip.standardOutput = pipe; unzip.standardError = Pipe()
+            try unzip.run()
+            let output = pipe.fileHandleForReading.readDataToEndOfFile(); unzip.waitUntilExit()
+            return output
+        }
         if let cover = NSBitmapImageRep(data: data)?.cgImage {
             let scale = min(Double(cellWidth - 8) / Double(cover.width), Double(cellHeight - 26) / Double(cover.height))
             NSGraphicsContext.current?.cgContext.draw(cover, in: CGRect(x: Double(x + 4), y: Double(y + 4), width: Double(cover.width) * scale, height: Double(cover.height) * scale))
@@ -696,7 +712,8 @@ func writeCover(draft: BookDraft, pageImage: URL, to url: URL) throws {
 
 func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     let fm = FileManager.default
-    let stem = slug(draft.title)
+    // Taken from the JSON file, so rebuilding an older book keeps its names.
+    let stem = jsonURL.lastPathComponent.replacingOccurrences(of: ".ocr.json", with: "")
     let stage = bookDir.appendingPathComponent(".epub-stage")
     if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
     let metaInf = stage.appendingPathComponent("META-INF")
@@ -742,7 +759,7 @@ func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     if fm.fileExists(atPath: epubURL.path) { try fm.removeItem(at: epubURL) }
     try run("/usr/bin/zip", ["-X0", epubURL.path, "mimetype"], cwd: stage)
     try run("/usr/bin/zip", ["-Xr9D", epubURL.path, "META-INF", "EPUB"], cwd: stage)
-    try run("/usr/bin/unzip", ["-t", epubURL.path], cwd: bookDir)
+    try withPlainCopy(of: epubURL) { try run("/usr/bin/unzip", ["-t", $0], cwd: bookDir) }
     let validation = validateEPUB(epubURL)
     try reviewHTML(draft: draft, validation: validation, to: bookDir.appendingPathComponent("\(stem).review.html"))
     try validation.write(to: bookDir.appendingPathComponent("\(stem).validation.txt"), atomically: true, encoding: .utf8)
@@ -822,7 +839,7 @@ func processWord(_ url: URL, options: Options) throws -> URL {
     let named = wordTitleAndAuthor(url)
     let title = cleanSpaces(options.title ?? named.title)
     let author = cleanSpaces(options.author ?? named.author)
-    let stem = slug(title)
+    let stem = bookName(title: title, author: author)
     let fm = FileManager.default
     let bookDir = options.output.appendingPathComponent(stem)
     if fm.fileExists(atPath: bookDir.appendingPathComponent("\(stem).ocr.json").path) {
@@ -883,7 +900,7 @@ func processWord(_ url: URL, options: Options) throws -> URL {
     if fm.fileExists(atPath: epubURL.path) { try fm.removeItem(at: epubURL) }
     try run("/usr/bin/zip", ["-X0", epubURL.path, "mimetype"], cwd: stage)
     try run("/usr/bin/zip", ["-Xr9D", epubURL.path, "META-INF", "EPUB"], cwd: stage)
-    try run("/usr/bin/unzip", ["-t", epubURL.path], cwd: bookDir)
+    try withPlainCopy(of: epubURL) { try run("/usr/bin/unzip", ["-t", $0], cwd: bookDir) }
     let validation = validateEPUB(epubURL)
     try validation.write(to: bookDir.appendingPathComponent("\(stem).validation.txt"), atomically: true, encoding: .utf8)
     try fm.removeItem(at: stage)

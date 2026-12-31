@@ -95,6 +95,8 @@ To convert every Word file in a folder and its subfolders, add `--word --recursi
 
 ## Output for each book
 
+The output folder and its files are named `Author - Title`, or just the title when there is no author. Books converted earlier keep their names when rebuilt.
+
 - `<book>.epub` - reflowable EPUB for Storyteller.
 - `<book>.review.html` - page image and recognised text shown side by side.
 - `<book>.ocr.json` - editable review source.
