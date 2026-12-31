@@ -55,6 +55,10 @@ scripts/storyteller-epub --rebuild <book.ocr.json>
 
 Report whether EPUBCheck passed, list any unresolved passages, and provide the final EPUB. Do not claim a clean conversion when low-confidence, clipped, empty, or suspicious pages remain unreviewed.
 
+## Delegated review
+
+If the user asks for a delegated review, or to use local or cheaper models, read `references/delegated-review.md` and follow it.
+
 ## Boundaries
 
 - Apple Vision OCR and EPUB generation run locally on macOS.
