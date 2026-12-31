@@ -7,6 +7,10 @@
   upload-books BOOKS_DIR --status [--wait]    show alignment progress (--wait: live)
   upload-books --save-login                   store your sign-in for later runs
 
+  upload-books --publish-to URL --collection NAME [--only Freckles] [--dry-run]
+      send books already aligned on --url to another server, without realigning.
+      Books with under half their sentences synced are held back.
+
 Books already in Storyteller are not uploaded again, so reruns are safe.
 Storyteller does not accept .wma, so those tracks are converted to temporary
 .m4a copies with ffmpeg; the originals are not changed.
@@ -39,6 +43,7 @@ AUDIO = {".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4
 # Interactive CD-ROM folders hold sound effects, not the narration.
 SKIP_DIRS = {"cd", "cd-rom", "activities"}
 CHUNK = 8 * 1024 * 1024
+DEFAULT_URL = "http://localhost:8007"
 LOGIN_FILE = Path.home() / ".config" / "storyteller-epub" / "login"
 
 
@@ -105,14 +110,23 @@ def find_books(root):
     return books, skipped
 
 
-def read_login():
+def login_file(url):
+    """Each server has its own file, so a saved sign-in is only sent to its server."""
+    if url.rstrip("/") == DEFAULT_URL:
+        return LOGIN_FILE
+    parts = urllib.parse.urlsplit(url)
+    name = re.sub(r"[^A-Za-z0-9.-]+", "_", f"{parts.scheme}_{parts.netloc}{parts.path.rstrip('/')}")
+    return LOGIN_FILE.with_name(f"login-{name}")
+
+
+def read_login(file):
     try:
-        lines = LOGIN_FILE.read_text(encoding="utf-8").splitlines()
+        lines = file.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return None
     values = dict(line.split("=", 1) for line in lines if "=" in line)
     if not values.get("username") or not values.get("password"):
-        sys.exit(f"{LOGIN_FILE} needs a username= line and a password= line.")
+        sys.exit(f"{file} needs a username= line and a password= line.")
     return values["username"], values["password"]
 
 
@@ -120,18 +134,18 @@ def ask_login():
     return input("Username or email: "), getpass.getpass("Password (hidden): ")
 
 
-def write_login(user, password):
-    LOGIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(LOGIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def write_login(file, user, password):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         os.fchmod(handle.fileno(), 0o600)
         handle.write(f"username={user}\npassword={password}\n")
 
 
 class Storyteller:
-    def __init__(self, url):
+    def __init__(self, url, token=None):
         self.url = url.rstrip("/")
-        self.token = os.environ.get("STORYTELLER_TOKEN")
+        self.token = token
 
     def request(self, method, path, data=None, headers=None):
         headers = dict(headers or {})
@@ -144,7 +158,7 @@ class Storyteller:
     def sign_in(self, login=None):
         if self.token and not login:
             return
-        saved = None if login else read_login()
+        saved = None if login else read_login(login_file(self.url))
         if not (login or saved):
             print(f"Sign in to {self.url}")
         user, password = login or saved or ask_login()
@@ -154,7 +168,7 @@ class Storyteller:
                 "POST", "/api/v2/token", body, {"Content-Type": "application/x-www-form-urlencoded"}
             )
         except urllib.error.HTTPError as error:
-            source = f" with the login in {LOGIN_FILE}" if saved else ""
+            source = f" with the login in {login_file(self.url)}" if saved else ""
             sys.exit(f"Sign-in failed{source} (HTTP {error.code}).")
         self.token = json.loads(raw)["access_token"]
 
@@ -177,6 +191,9 @@ class Storyteller:
         )
         # Keep only the path, so the upload stays on the server we signed in to.
         location = urllib.parse.urlsplit(headers["Location"]).path
+        prefix = urllib.parse.urlsplit(self.url).path
+        if prefix and location.startswith(prefix):
+            location = location[len(prefix):]
         offset = 0
         with path.open("rb") as handle:
             while offset < size:
@@ -188,6 +205,18 @@ class Storyteller:
                     {**tus, "Upload-Offset": str(offset), "Content-Type": "application/offset+octet-stream"},
                 )
                 offset = int(headers["Upload-Offset"])
+
+    def download(self, book_uuid, target):
+        request = urllib.request.Request(
+            f"{self.url}/api/v2/books/{book_uuid}/files?format=readaloud",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(request, timeout=600) as response, target.open("wb") as handle:
+            shutil.copyfileobj(response, handle)
+
+    def collections(self):
+        _, raw = self.request("GET", "/api/v2/collections")
+        return json.loads(raw)
 
     def process(self, book_uuid):
         self.request("POST", f"/api/v2/books/{book_uuid}/process", b"")
@@ -327,10 +356,90 @@ def report(server, books, wait):
         time.sleep(60)
 
 
+def synced(path):
+    """(synced sentences, all sentences) in an aligned EPUB."""
+    pars = spans = 0
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if name.endswith(".smil"):
+                pars += len(re.findall(rb"<(?:\w+:)?par[\s>]", z.read(name)))
+            elif name.endswith((".xhtml", ".html")):
+                spans += len(re.findall(rb"<span[^>]*\sid=\"[^\"]*-s\d+\"", z.read(name)))
+    return pars, spans
+
+
+def publish_book(source, target, item, collection, existing):
+    """Send one aligned book. target is None for a dry run."""
+    found, _ = match({"uuid": item["uuid"], "title": item["title"]}, existing)
+    if found and has(found, "readaloud"):
+        return "already there"
+    if found and found["uuid"] != item["uuid"]:
+        return "skipped: a book with this title is there, without aligned audio"
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary, "book.epub")
+        source.download(item["uuid"], path)
+        pars, spans = synced(path)
+        if not pars or pars < spans / 2:
+            return f"HELD BACK: only {pars} of {spans} sentences are synced"
+        size = f"{path.stat().st_size / 1e6:.0f} MB"
+        if not target:
+            return f"would send ({size}, {pars} sentences synced)"
+        name = re.sub(r'[/\\:\x00-\x1f]+', " ", item["title"]).strip(". ")[:150] or item["uuid"]
+        extra = {"bookUuid": item["uuid"], "collection": collection}
+        print(f"    uploading {size}", flush=True)
+        target.upload(path, f"{name}.epub", "application/epub+zip", extra)
+    for _ in range(60):
+        found, ours = match(item, target.books())
+        if ours and has(found, "readaloud"):
+            return "sent"
+        time.sleep(2)
+    raise RuntimeError("uploaded, but the server does not list it as aligned; check it there")
+
+
+def publish(args, token):
+    source = Storyteller(args.url, token)
+    source.sign_in()
+    items = sorted(
+        (i for i in source.books() if state(i)[0] == "ALIGNED" and has(i, "readaloud")),
+        key=lambda i: i["title"].casefold(),
+    )
+    if args.only:
+        items = [i for i in items if any(w.casefold() in i["title"].casefold() for w in args.only)]
+    if not items:
+        sys.exit("No aligned books to send.")
+
+    target, collection, existing = None, None, []
+    if not args.dry_run:
+        if args.publish_to.startswith("http://") and urllib.parse.urlsplit(args.publish_to).hostname not in ("localhost", "127.0.0.1"):
+            print("Warning: this address is http, so your password is sent unencrypted.")
+        target = Storyteller(args.publish_to)
+        target.sign_in()
+        available = target.collections()
+        found = [c for c in available if c["name"].casefold() == args.collection.casefold()]
+        if len(found) != 1:
+            sys.exit(f"No single collection named {args.collection!r}. There are: " + ", ".join(c["name"] for c in available))
+        collection, existing = found[0]["uuid"], target.books()
+
+    problems = []
+    for index, item in enumerate(items, 1):
+        print(f"[{index}/{len(items)}] {item['title']}", flush=True)
+        try:
+            result = publish_book(source, target, item, collection, existing)
+        except Exception as error:
+            result = f"FAILED: {error}"
+        print("    " + result + " " * 10)
+        if result.startswith(("HELD", "FAILED", "skipped")):
+            problems.append(f"{item['title']}: {result}")
+    if problems:
+        print("\nNot sent:", *problems, sep="\n  ")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("books_dir", type=Path, nargs="?")
-    parser.add_argument("--url", default="http://localhost:8007")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--publish-to", metavar="URL", help="send books aligned on --url to this server")
+    parser.add_argument("--collection", help="with --publish-to: an existing collection to put them in")
     parser.add_argument("--only", action="append", help="folder name contains this (repeatable)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--retry", action="store_true", help="restart failed or stopped alignments")
@@ -342,10 +451,16 @@ def main():
     if args.save_login:
         login = ask_login()
         Storyteller(args.url).sign_in(login)
-        write_login(*login)
-        print(f"Saved to {LOGIN_FILE}")
+        write_login(login_file(args.url), *login)
+        print(f"Saved to {login_file(args.url)}")
         if not args.books_dir:
             return
+    # A token from the environment is for --url only, never for --publish-to.
+    token = os.environ.get("STORYTELLER_TOKEN")
+    if args.publish_to:
+        if not (args.collection or args.dry_run):
+            parser.error("--publish-to needs --collection")
+        return publish(args, token)
     if not args.books_dir:
         parser.error("BOOKS_DIR is required")
 
@@ -367,7 +482,7 @@ def main():
         print(f"\n{len(books)} books, {sum(len(b['tracks']) for b in books)} audio files")
         return
 
-    server = Storyteller(args.url)
+    server = Storyteller(args.url, token)
     server.sign_in()
     if not args.status:
         failed = []
