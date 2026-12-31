@@ -1,6 +1,6 @@
 # Storyteller EPUB
 
-A Codex skill that converts scanned or image-based PDFs into reflowable, text-based EPUBs for [Storyteller](https://storyteller-platform.gitlab.io/storyteller/) audiobook alignment, then helps review OCR warnings and repair uncertain passages. OCR and EPUB generation run locally on your Mac.
+A Codex skill that converts Word files, and scanned or image-based PDFs, into reflowable, text-based EPUBs for [Storyteller](https://storyteller-platform.gitlab.io/storyteller/) audiobook alignment, then helps review OCR warnings and repair uncertain passages. OCR and EPUB generation run locally on your Mac.
 
 ## Requirements
 
@@ -27,6 +27,8 @@ In Terminal:
   --output "$HOME/Documents/Converted Books" \
   "/path/to/Book.pdf"
 ```
+
+Word files (`.doc`, `.docx`) work the same way; see the [quick start](Storyteller-EPUB-Quick-Start.md#word-files).
 
 The first run compiles the Swift source. See the [quick start](Storyteller-EPUB-Quick-Start.md) for the review workflow and options.
 
