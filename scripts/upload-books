@@ -5,11 +5,14 @@
   upload-books BOOKS_DIR --only Freckles      upload matching folders only
   upload-books BOOKS_DIR                      upload everything
   upload-books BOOKS_DIR --status [--wait]    show alignment progress
+  upload-books --save-login                   store your sign-in for later runs
 
 Books already in Storyteller are not uploaded again, so reruns are safe.
 Storyteller does not accept .wma, so those tracks are converted to temporary
 .m4a copies with ffmpeg; the originals are not changed.
-Sign-in is asked for in the terminal and not saved. Python 3.9+, no packages (ffmpeg for .wma).
+Sign-in is read from ~/.config/storyteller-epub/login if that file exists, and
+asked for in the terminal otherwise. --save-login writes the file, as plain text
+that only your user can read: username=... and password=... on two lines. Python 3.9+, no packages (ffmpeg for .wma).
 """
 
 import argparse
@@ -35,6 +38,7 @@ AUDIO = {".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4
 # Interactive CD-ROM folders hold sound effects, not the narration.
 SKIP_DIRS = {"cd", "cd-rom", "activities"}
 CHUNK = 8 * 1024 * 1024
+LOGIN_FILE = Path.home() / ".config" / "storyteller-epub" / "login"
 
 
 def natural(path):
@@ -100,6 +104,29 @@ def find_books(root):
     return books, skipped
 
 
+def read_login():
+    try:
+        lines = LOGIN_FILE.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    if not values.get("username") or not values.get("password"):
+        sys.exit(f"{LOGIN_FILE} needs a username= line and a password= line.")
+    return values["username"], values["password"]
+
+
+def ask_login():
+    return input("Username or email: "), getpass.getpass("Password (hidden): ")
+
+
+def write_login(user, password):
+    LOGIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(LOGIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(f"username={user}\npassword={password}\n")
+
+
 class Storyteller:
     def __init__(self, url):
         self.url = url.rstrip("/")
@@ -113,19 +140,21 @@ class Storyteller:
         with urllib.request.urlopen(request, timeout=600) as response:
             return response.headers, response.read()
 
-    def sign_in(self):
-        if self.token:
+    def sign_in(self, login=None):
+        if self.token and not login:
             return
-        print(f"Sign in to {self.url}")
-        user = input("Username or email: ")
-        password = getpass.getpass("Password (hidden): ")
+        saved = None if login else read_login()
+        if not (login or saved):
+            print(f"Sign in to {self.url}")
+        user, password = login or saved or ask_login()
         body = urllib.parse.urlencode({"usernameOrEmail": user, "password": password}).encode()
         try:
             _, raw = self.request(
                 "POST", "/api/v2/token", body, {"Content-Type": "application/x-www-form-urlencoded"}
             )
         except urllib.error.HTTPError as error:
-            sys.exit(f"Sign-in failed (HTTP {error.code}).")
+            source = f" with the login in {LOGIN_FILE}" if saved else ""
+            sys.exit(f"Sign-in failed{source} (HTTP {error.code}).")
         self.token = json.loads(raw)["access_token"]
 
     def books(self):
@@ -260,14 +289,25 @@ def report(server, books, wait):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("books_dir", type=Path)
+    parser.add_argument("books_dir", type=Path, nargs="?")
     parser.add_argument("--url", default="http://localhost:8007")
     parser.add_argument("--only", action="append", help="folder name contains this (repeatable)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--retry", action="store_true", help="restart failed or stopped alignments")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--wait", action="store_true", help="keep reporting until nothing is queued")
+    parser.add_argument("--save-login", action="store_true", help=f"check your sign-in and store it in {LOGIN_FILE}")
     args = parser.parse_args()
+
+    if args.save_login:
+        login = ask_login()
+        Storyteller(args.url).sign_in(login)
+        write_login(*login)
+        print(f"Saved to {LOGIN_FILE}")
+        if not args.books_dir:
+            return
+    if not args.books_dir:
+        parser.error("BOOKS_DIR is required")
 
     books, skipped = find_books(args.books_dir.expanduser())
     if args.only:

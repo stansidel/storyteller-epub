@@ -46,7 +46,7 @@ Only convert books you have the right to copy.
 ~/.codex/skills/storyteller-epub/scripts/upload-books "/path/to/Books"
 ```
 
-It needs Python 3.9 or later, and `ffmpeg` for `.wma` audio, which Storyteller does not accept. The server is `http://localhost:8007` unless you pass `--url`. It asks for your Storyteller sign-in in the terminal and does not save it. Run it with `--help` for the other options.
+It needs Python 3.9 or later, and `ffmpeg` for `.wma` audio, which Storyteller does not accept. The server is `http://localhost:8007` unless you pass `--url`. It asks for your Storyteller sign-in in the terminal. To stop it asking, run `upload-books --save-login` once: it stores the sign-in as plain text in `~/.config/storyteller-epub/login`, readable only by your user. Delete that file to undo it. Run it with `--help` for the other options.
 
 ## Licence
 
