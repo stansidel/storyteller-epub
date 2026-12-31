@@ -51,6 +51,23 @@ Convert every PDF in a folder:
 
 Add `--recursive` to include PDFs in subfolders. Add `--language fr-FR`, `de-DE`, or another Apple Vision language code for non-English books.
 
+## Better OCR with a local model
+
+Add `--ocr ollama` to read scanned text with a vision model in [Ollama](https://ollama.com) instead of Apple Vision. On the pages tested it was much better at quotation marks and punctuation.
+
+```bash
+ollama pull gemma4:31b   # once, about 19 GB
+~/.codex/skills/storyteller-epub/scripts/storyteller-epub \
+  --ocr ollama --output "$HOME/Documents/Converted Books" \
+  "/path/to/PDF folder"
+```
+
+- It is slow: about 20 seconds a page on an M3 Max, and it needs plenty of memory.
+- `--ocr-model <name>` picks another installed vision model. Cloud models are refused and nothing is downloaded for you.
+- If Ollama is not running or the model is missing, Apple Vision is used and the script says so. A page the model fails on also uses Apple Vision, with a warning.
+- Apple Vision still reads every page. Where the two readings differ a lot, the page gets a warning: models can drop or invent text.
+- In `*.ocr.json`, `sourceMode` is `ollama:<model>` for these pages, and `lines` holds Apple's reading.
+
 ## Title and author
 
 Name a PDF or Word file `Author - Title` to set both. The name is split at the first ` - `, and a trailing note in parentheses is ignored. This takes priority over PDF metadata; `--title` and `--author` override it. Other PDF names use the PDF metadata, with the file name as the title if there is none.
@@ -112,6 +129,6 @@ After correcting only the `paragraphs` entries in the OCR JSON, rebuild with:
 
 ## Offline behaviour
 
-The converter prefers Apple Vision OCR and keeps the PDF and generated text on the Mac. If Apple Vision is unavailable in a restricted execution environment, it automatically uses a locally installed Tesseract executable. The package includes EPUBCheck 5.4.0; running that validator also requires a local Java runtime.
+The converter uses Apple Vision OCR unless you pass `--ocr ollama`, and keeps the PDF and generated text on the Mac. If Apple Vision is unavailable in a restricted execution environment, it automatically uses a locally installed Tesseract executable. The package includes EPUBCheck 5.4.0; running that validator also requires a local Java runtime.
 
 The first Terminal run may compile the included Swift source if the cached executable is missing or out of date. That requires Apple's command-line developer tools but does not require an internet connection once those tools are installed.

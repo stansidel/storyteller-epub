@@ -23,6 +23,12 @@ If the first page is a two-page cover spread, the script picks the front half. C
 
 Each book receives its own output folder containing the EPUB, editable OCR JSON, review report, and page images.
 
+### Local model OCR
+
+Add `--ocr ollama` when the user asks for Ollama or better OCR. A vision model on this Mac reads the text (default `gemma4:31b`; `--ocr-model <name>` picks another installed one). It is much slower, about 20 seconds a page on an M3 Max, so run large batches in the background. If Ollama or the model is not available, the converter says so and uses Apple Vision; report that. It never downloads a model and refuses cloud models.
+
+Apple Vision still reads every page as a cross-check. A warning that the two readings differ means the page needs comparing with its image; `lines` in the OCR JSON hold Apple's reading.
+
 ## Word files
 
 ```bash
@@ -62,6 +68,6 @@ If the user asks for a delegated review, or to use local or cheaper models, read
 ## Boundaries
 
 - Apple Vision OCR and EPUB generation run locally on macOS.
-- Ordinary conversion needs no network access.
+- Ordinary conversion needs no network access. With `--ocr ollama`, page images go only to the Ollama server on this Mac.
 - The first run compiles the bundled Swift source locally and caches the executable inside the skill.
 - If EPUBCheck cannot run because Java is unavailable, report that clearly; the tool still performs structural ZIP and XML checks.
