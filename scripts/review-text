@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Mechanical steps of the text-only delegated review. See references/delegated-review.md."""
+import argparse
+import collections
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONVERTER = Path(__file__).resolve().parent / "storyteller-epub"
+TRAILING_NUMBER = re.compile(r"(?:^|\s)(?:[_|•·]\s*)?(\d{1,3})\s*$")
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def books(root):
+    """Book folders under root, or root itself if it is one."""
+    if list(root.glob("*.epub")):
+        return [root]
+    return sorted(d for d in root.iterdir() if d.is_dir() and list(d.glob("*.epub")))
+
+
+def ocr_file(book):
+    found = sorted(book.glob("*.ocr.json"))
+    return found[0] if found else None
+
+
+def record_file(ocr):
+    return ocr.with_name(ocr.name.replace(".ocr.json", ".reviewed.json"))
+
+
+def strip_page_numbers(draft):
+    """Remove printed page numbers that end a page and fit one numbering for the whole book."""
+    found = {}
+    for page in draft["pages"]:
+        if page["paragraphs"]:
+            match = TRAILING_NUMBER.search(page["paragraphs"][-1])
+            if match:
+                found[page["page"]] = (int(match.group(1)), match.start())
+    votes = collections.Counter(
+        (step, number - step * page) for step in (1, 2) for page, (number, _) in found.items())
+    if not votes:
+        return 0
+    (step, offset), support = votes.most_common(1)[0]
+    with_text = sum(1 for page in draft["pages"] if page["paragraphs"])
+    if support < max(5, 0.3 * with_text):
+        return 0
+    removed = 0
+    for page in draft["pages"]:
+        number, start = found.get(page["page"], (None, 0))
+        if number == step * page["page"] + offset:
+            last = page["paragraphs"][-1][:start].rstrip()
+            page["paragraphs"][-1:] = [last] if last else []
+            removed += 1
+    return removed
+
+
+def prepare(args):
+    args.work.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for book in books(args.root):
+        ocr = ocr_file(book)
+        if not ocr or (record_file(ocr).exists() and not args.again):
+            continue
+        if args.limit and count >= args.limit:
+            break
+        count += 1
+        backup = ocr.with_name(ocr.name + ".orig")
+        if not backup.exists():
+            shutil.copyfile(ocr, backup)
+        draft = load(ocr)
+        removed = strip_page_numbers(draft)
+        save(ocr, draft)
+        task = args.work / book.name
+        task.mkdir(exist_ok=True)
+        lines = []
+        for page in draft["pages"]:
+            lines.append(f"=== page {page['page']}")
+            lines += [f"[{i}] {text}" for i, text in enumerate(page["paragraphs"])]
+        (task / "text.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        save(task / "task.json", {"book": str(book.resolve()), "pageImages": str((book / "pages").resolve())})
+        (task / "fixes.json").unlink(missing_ok=True)
+        print(f"{task}  ({len(draft['pages'])} pages, {removed} page numbers removed)")
+    print(f"{count} book(s) prepared")
+
+
+def apply_fixes(draft, fixes):
+    pages = {page["page"]: page for page in draft["pages"]}
+    failed = []
+    applied = 0
+    for fix in fixes:
+        try:
+            paragraphs = pages[fix["page"]]["paragraphs"]
+            if "paragraphs" in fix:  # whole page replaced, e.g. wrong reading order
+                if not all(isinstance(p, str) for p in fix["paragraphs"]):
+                    raise ValueError
+                paragraphs[:] = fix["paragraphs"]
+            elif fix["old"] == "" and not paragraphs:  # text for an empty page
+                paragraphs.append(fix["new"])
+            else:
+                index = fix["paragraph"]
+                if index < 0 or not fix["old"] or paragraphs[index].count(fix["old"]) != 1:
+                    raise ValueError
+                paragraphs[index] = paragraphs[index].replace(fix["old"], fix["new"])
+            applied += 1
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            failed.append(fix)
+    for page in draft["pages"]:
+        page["paragraphs"] = [p for p in page["paragraphs"] if p.strip()]
+    return applied, failed
+
+
+def apply(args):
+    problems = 0
+    for task in args.tasks:
+        try:
+            book = Path(load(task / "task.json")["book"])
+            result = load(task / "fixes.json")
+            ocr = ocr_file(book)
+            draft = load(ocr)
+            applied, failed = apply_fixes(draft, result["fixes"])
+            previous = ocr.read_bytes()
+            save(ocr, draft)
+            run = subprocess.run([str(CONVERTER), "--rebuild", str(ocr)], capture_output=True, text=True)
+            if run.returncode != 0:
+                ocr.write_bytes(previous)
+                raise RuntimeError("rebuild failed: " + run.stderr.strip()[-300:])
+            validation = next(book.glob("*.validation.txt")).read_text(encoding="utf-8")
+            status = "passed" if "EPUBCheck exit status: 0" in validation else "NOT passed"
+            save(record_file(ocr), {"applied": applied, "failed": failed,
+                                    "unsure": result.get("unsure", []), "epubcheck": status})
+            print(f"{book.name}: {applied} applied, {len(failed)} failed, "
+                  f"{len(result.get('unsure', []))} unsure, EPUBCheck {status}")
+        except Exception as error:  # one bad book must not stop the batch
+            problems += 1
+            print(f"{task.name}: not applied ({error})")
+    return 1 if problems else 0
+
+
+def report(args):
+    for book in books(args.root):
+        ocr = ocr_file(book)
+        if not ocr:
+            print(f"{book.name}: no OCR data (check title, author and sections only)")
+        elif not record_file(ocr).exists():
+            print(f"{book.name}: pending")
+        else:
+            record = load(record_file(ocr))
+            print(f"{book.name}: reviewed, {record['applied']} fixes, {len(record['failed'])} failed, "
+                  f"{len(record['unsure'])} unsure, EPUBCheck {record['epubcheck']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("prepare", help="export the text of books not yet reviewed")
+    p.add_argument("root", type=Path)
+    p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--again", action="store_true", help="include reviewed books")
+    p.set_defaults(run=prepare)
+    a = commands.add_parser("apply", help="apply fixes.json, rebuild and record")
+    a.add_argument("tasks", type=Path, nargs="+")
+    a.set_defaults(run=apply)
+    r = commands.add_parser("report", help="list what is reviewed and pending")
+    r.add_argument("root", type=Path)
+    r.set_defaults(run=report)
+    args = parser.parse_args()
+    sys.exit(args.run(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

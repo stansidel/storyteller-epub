@@ -45,7 +45,7 @@ Keep token use low:
 
 Read `references/review.md` before reviewing OCR. Inspect the generated `*.review.html` or `*.ocr.json`, then visually inspect every page listed under `warnings` against its corresponding image in `pages/`.
 
-Edit only the `paragraphs` arrays in `*.ocr.json` when correcting text. Preserve the source wording, reading order, dialogue, paragraph boundaries, and intentional truncation. Never invent physically missing text; leave a clear warning when another source is needed.
+Edit only the `paragraphs` arrays in `*.ocr.json` when correcting text. Preserve the source wording, reading order, dialogue, paragraph boundaries, and intentional truncation, apart from obvious nonsense (see `references/review.md`). Never invent physically missing text beyond an obvious word; leave a clear warning when another source is needed.
 
 After corrections, rebuild and revalidate:
 
