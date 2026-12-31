@@ -4,7 +4,7 @@
   upload-books BOOKS_DIR --dry-run            show what would be uploaded
   upload-books BOOKS_DIR --only Freckles      upload matching folders only
   upload-books BOOKS_DIR                      upload everything
-  upload-books BOOKS_DIR --status [--wait]    show alignment progress
+  upload-books BOOKS_DIR --status [--wait]    show alignment progress (--wait: live)
   upload-books --save-login                   store your sign-in for later runs
 
 Books already in Storyteller are not uploaded again, so reruns are safe.
@@ -21,6 +21,7 @@ import getpass
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -269,20 +270,59 @@ def handle(server, book, retry):
     return "alignment started"
 
 
+ORDER = ("processing", "error", "stopped", "not uploaded", "not started", "queued", "aligned")
+
+
+def status_rows(books, existing):
+    rows = []
+    for book in books:
+        item, _ = match(book, existing)
+        status, stage = state(item) if item else (None, None)
+        kind = "not uploaded" if not item else (status or "not started").lower()
+        label = kind
+        if status in ("PROCESSING", "ERROR") and stage:
+            label += f" ({stage.lower()})"
+        position = ((item or {}).get("readaloud") or {}).get("queuePosition") or 0
+        rows.append((kind, position, label, book["folder"]))
+    return rows
+
+
+def render(rows, height=None):
+    """Totals, then one line per book. With a height, keep it to one screen."""
+    counts = {kind: sum(row[0] == kind for row in rows) for kind in ORDER}
+    head = [
+        f"{time.strftime('%H:%M:%S')}  {len(rows)} books: "
+        + ", ".join(f"{count} {kind}" for kind, count in counts.items() if count),
+        "",
+    ]
+    rows = sorted(rows, key=lambda row: (ORDER.index(row[0]) if row[0] in ORDER else 0, row[1], row[3]))
+    body = [f"  {label:36} {folder}" for _, _, label, folder in rows]
+    if height:
+        # Show only the next few queued books, so finished ones stay visible.
+        queued = [line for row, line in zip(rows, body) if row[0] == "queued"]
+        body = [line for line in body if line not in queued[5:]]
+        room = max(height - len(head) - 2, 1)
+        hidden = len(rows) - min(len(body), room)
+        if hidden:
+            body = body[:room] + [f"  ... and {hidden} more"]
+    return "\n".join(head + body)
+
+
 def report(server, books, wait):
+    live = wait and sys.stdout.isatty()
     while True:
-        existing = server.books()
-        active = 0
-        print(time.strftime("\n%H:%M:%S"))
-        for book in books:
-            item, _ = match(book, existing)
-            status, stage = state(item) if item else (None, None)
-            active += status in ("QUEUED", "PROCESSING")
-            label = "not uploaded" if not item else (status or "not started").lower()
-            if status in ("PROCESSING", "ERROR") and stage:
-                label += f" ({stage.lower()})"
-            print(f"  {label:36} {book['folder']}")
-        if not wait or not active:
+        try:
+            rows = status_rows(books, server.books())
+        except (urllib.error.URLError, OSError) as error:
+            if not wait:
+                raise
+            print(f"{time.strftime('%H:%M:%S')}  cannot reach Storyteller, retrying: {error}", flush=True)
+            time.sleep(60)
+            continue
+        text = render(rows, shutil.get_terminal_size().lines if live else None)
+        # Move to the top left and clear the screen before redrawing.
+        print(("\033[H\033[2J" if live else "\n") + text, flush=True)
+        if not wait or not any(row[0] in ("queued", "processing") for row in rows):
             return
         time.sleep(60)
 
@@ -295,7 +335,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--retry", action="store_true", help="restart failed or stopped alignments")
     parser.add_argument("--status", action="store_true")
-    parser.add_argument("--wait", action="store_true", help="keep reporting until nothing is queued")
+    parser.add_argument("--wait", action="store_true", help="redraw the status every minute until nothing is queued")
     parser.add_argument("--save-login", action="store_true", help=f"check your sign-in and store it in {LOGIN_FILE}")
     args = parser.parse_args()
 
