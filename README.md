@@ -6,6 +6,7 @@ A Codex skill that converts Word files, and scanned or image-based PDFs, into re
 
 - macOS with Apple's command-line developer tools (`xcode-select --install`)
 - Java, for EPUBCheck validation (optional)
+- [Ollama](https://ollama.com) with a vision model, only for `--ocr ollama` (optional, better text but slower)
 - Tesseract, used only if Apple Vision OCR is unavailable (optional, `brew install tesseract`)
 
 ## Install
