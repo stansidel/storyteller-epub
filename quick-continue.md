@@ -105,7 +105,7 @@ Upload all books with the script:
 Check the alignment status on Storyteller and using the script:
 
 ```bash
-./scripts/upload-books ~/Desktop/"Penguin Level X" --wait
+./scripts/upload-books ~/Desktop/"Penguin Level X" --status --wait
 ```
 
 When everything's finished, continue to the next step.
