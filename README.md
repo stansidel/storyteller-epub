@@ -37,6 +37,17 @@ Generated EPUBs, OCR JSON and review pages record the full path of the source PD
 
 Only convert books you have the right to copy.
 
+## Upload to Storyteller
+
+`scripts/upload-books` uploads book folders to a running Storyteller server and starts alignment. Each folder in the directory you give it needs one EPUB and its audio files, in that folder or below it.
+
+```bash
+~/.codex/skills/storyteller-epub/scripts/upload-books "/path/to/Books" --dry-run
+~/.codex/skills/storyteller-epub/scripts/upload-books "/path/to/Books"
+```
+
+It needs Python 3.9 or later, and `ffmpeg` for `.wma` audio, which Storyteller does not accept. The server is `http://localhost:8007` unless you pass `--url`. It asks for your Storyteller sign-in in the terminal and does not save it. Run it with `--help` for the other options.
+
 ## Licence
 
 The code in this repository is released under the [MIT licence](LICENSE). The bundled EPUBCheck 5.4.0 in `vendor/` and its dependencies keep their own licences: see [`LICENSE.txt`](vendor/epubcheck-5.4.0/LICENSE.txt) and [`THIRD-PARTY.txt`](vendor/epubcheck-5.4.0/THIRD-PARTY.txt).

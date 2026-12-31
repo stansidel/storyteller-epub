@@ -75,3 +75,7 @@ PDF books have no headings until they are marked: a paragraph in `*.ocr.json` st
 - Ordinary conversion needs no network access. With `--ocr ollama`, page images go only to the Ollama server on this Mac.
 - The first run compiles the bundled Swift source locally and caches the executable inside the skill.
 - If EPUBCheck cannot run because Java is unavailable, report that clearly; the tool still performs structural ZIP and XML checks.
+
+## Upload to Storyteller
+
+Only when the user asks to upload or align books. `scripts/upload-books <books-directory>` takes one folder per book, holding the EPUB and its audio; it does not add audio to the converter's output folders. Run `--dry-run` first and report skipped folders. The real run asks for a sign-in, so have the user run it or type the password themselves in a terminal. Use `--only <name>` to try one or two books before the whole library. `--status` shows alignment progress.

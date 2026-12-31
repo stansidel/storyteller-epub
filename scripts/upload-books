@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Upload book folders (EPUB + audio) to Storyteller and start alignment.
+
+  upload-books BOOKS_DIR --dry-run            show what would be uploaded
+  upload-books BOOKS_DIR --only Freckles      upload matching folders only
+  upload-books BOOKS_DIR                      upload everything
+  upload-books BOOKS_DIR --status [--wait]    show alignment progress
+
+Books already in Storyteller are not uploaded again, so reruns are safe.
+Storyteller does not accept .wma, so those tracks are converted to temporary
+.m4a copies with ffmpeg; the originals are not changed.
+Sign-in is asked for in the terminal and not saved. Python 3.9+, no packages (ffmpeg for .wma).
+"""
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from xml.etree import ElementTree
+
+AUDIO = {".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4", ".wma"}
+# Interactive CD-ROM folders hold sound effects, not the narration.
+SKIP_DIRS = {"cd", "cd-rom", "activities"}
+CHUNK = 8 * 1024 * 1024
+
+
+def natural(path):
+    return [
+        [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", part.casefold())]
+        for part in path.parts
+    ]
+
+
+def normal(title):
+    return re.sub(r"\W+", "", title.casefold())
+
+
+def epub_title(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            container = ElementTree.fromstring(z.read("META-INF/container.xml"))
+            opf = container.find(".//{*}rootfile").get("full-path")
+            title = ElementTree.fromstring(z.read(opf)).find(
+                ".//{http://purl.org/dc/elements/1.1/}title"
+            )
+        return (title.text or "").strip() or path.stem
+    except Exception:
+        return path.stem
+
+
+def find_books(root):
+    books, skipped = [], []
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        epubs, audio = [], []
+        for base, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
+            for name in files:
+                if name.startswith("."):
+                    continue
+                path = Path(base, name)
+                if path.suffix.lower() == ".epub":
+                    epubs.append(path)
+                elif path.suffix.lower() in AUDIO:
+                    audio.append(path)
+        if not epubs:
+            continue
+        if len(epubs) > 1:
+            skipped.append((folder.name, "more than one EPUB"))
+        elif not audio:
+            skipped.append((folder.name, "no audio files"))
+        else:
+            audio.sort(key=lambda p: natural(p.relative_to(folder)))
+            # Storyteller orders tracks by file name, so number them.
+            tracks = [
+                (p, f"{i:03d} {p.stem}.m4a" if p.suffix.lower() == ".wma" else f"{i:03d} {p.name}")
+                for i, p in enumerate(audio, 1)
+            ]
+            books.append(
+                {
+                    "folder": folder.name,
+                    "epub": epubs[0],
+                    "tracks": tracks,
+                    "title": epub_title(epubs[0]),
+                    "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, "storyteller-upload:" + folder.name)),
+                }
+            )
+    return books, skipped
+
+
+class Storyteller:
+    def __init__(self, url):
+        self.url = url.rstrip("/")
+        self.token = os.environ.get("STORYTELLER_TOKEN")
+
+    def request(self, method, path, data=None, headers=None):
+        headers = dict(headers or {})
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        request = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return response.headers, response.read()
+
+    def sign_in(self):
+        if self.token:
+            return
+        print(f"Sign in to {self.url}")
+        user = input("Username or email: ")
+        password = getpass.getpass("Password (hidden): ")
+        body = urllib.parse.urlencode({"usernameOrEmail": user, "password": password}).encode()
+        try:
+            _, raw = self.request(
+                "POST", "/api/v2/token", body, {"Content-Type": "application/x-www-form-urlencoded"}
+            )
+        except urllib.error.HTTPError as error:
+            sys.exit(f"Sign-in failed (HTTP {error.code}).")
+        self.token = json.loads(raw)["access_token"]
+
+    def books(self):
+        _, raw = self.request("GET", "/api/v2/books")
+        return json.loads(raw)
+
+    def upload(self, path, name, filetype, extra):
+        size = path.stat().st_size
+        metadata = {"filename": name, "filetype": filetype, **extra}
+        encoded = ",".join(
+            f"{key} {base64.b64encode(value.encode()).decode()}" for key, value in metadata.items()
+        )
+        tus = {"Tus-Resumable": "1.0.0"}
+        headers, _ = self.request(
+            "POST",
+            "/api/v2/books/upload",
+            b"",
+            {**tus, "Upload-Length": str(size), "Upload-Metadata": encoded},
+        )
+        # Keep only the path, so the upload stays on the server we signed in to.
+        location = urllib.parse.urlsplit(headers["Location"]).path
+        offset = 0
+        with path.open("rb") as handle:
+            while offset < size:
+                handle.seek(offset)
+                headers, _ = self.request(
+                    "PATCH",
+                    location,
+                    handle.read(CHUNK),
+                    {**tus, "Upload-Offset": str(offset), "Content-Type": "application/offset+octet-stream"},
+                )
+                offset = int(headers["Upload-Offset"])
+
+    def process(self, book_uuid):
+        self.request("POST", f"/api/v2/books/{book_uuid}/process", b"")
+
+
+def convert(source, target):
+    # Apple's encoder (aac_at) is about three times faster than ffmpeg's own.
+    encoder = "aac_at" if sys.platform == "darwin" else "aac"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source), "-vn", "-c:a", encoder, "-b:a", "96k", str(target)],
+        check=True,
+    )
+
+
+def upload_tracks(server, tracks, extra):
+    with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor(os.cpu_count()) as pool:
+        ready = list(tracks)
+        jobs = []
+        for index, (path, name) in enumerate(ready):
+            if path.suffix.lower() == ".wma":
+                converted = Path(temporary, name)
+                jobs.append(pool.submit(convert, path, converted))
+                ready[index] = (converted, name)
+        if jobs:
+            print(f"    converting {len(jobs)} .wma tracks", flush=True)
+            for job in jobs:
+                job.result()
+        for number, (path, name) in enumerate(ready, 1):
+            print(f"    audio {number}/{len(ready)}", end="\r", flush=True)
+            suffix = path.suffix[1:].lower()
+            filetype = "video/mp4" if suffix == "mp4" else "audio/" + suffix
+            server.upload(path, name, filetype, extra)
+
+
+def match(book, existing):
+    for item in existing:
+        if item["uuid"] == book["uuid"]:
+            return item, True
+    for item in existing:
+        if normal(item.get("title") or "") == normal(book["title"]):
+            return item, False
+    return None, False
+
+
+def state(item):
+    readaloud = item.get("readaloud") or {}
+    return readaloud.get("status"), readaloud.get("currentStage")
+
+
+def has(item, kind):
+    return bool(item.get(kind)) and not item[kind].get("missing")
+
+
+def wait_for_files(server, book):
+    for _ in range(60):
+        item, ours = match(book, server.books())
+        if ours and has(item, "ebook") and has(item, "audiobook"):
+            return item
+        time.sleep(2)
+    raise RuntimeError("Storyteller did not register both the EPUB and the audio")
+
+
+def handle(server, book, retry):
+    item, ours = match(book, server.books())
+    if item and not ours:
+        return f"skipped: a book titled {item['title']!r} is already in Storyteller"
+    if not (item and has(item, "ebook") and has(item, "audiobook")):
+        extra = {"bookUuid": book["uuid"]}
+        if not (item and has(item, "ebook")):
+            server.upload(book["epub"], book["epub"].name, "application/epub+zip", extra)
+        extra["totalAudioFiles"] = str(len(book["tracks"]))
+        upload_tracks(server, book["tracks"], extra)
+        item = wait_for_files(server, book)
+    status, _ = state(item)
+    if status in ("QUEUED", "PROCESSING", "ALIGNED"):
+        return f"already {status.lower()}"
+    if status in ("ERROR", "STOPPED") and not retry:
+        return f"not restarted: alignment is {status.lower()} (use --retry)"
+    server.process(book["uuid"])
+    return "alignment started"
+
+
+def report(server, books, wait):
+    while True:
+        existing = server.books()
+        active = 0
+        print(time.strftime("\n%H:%M:%S"))
+        for book in books:
+            item, _ = match(book, existing)
+            status, stage = state(item) if item else (None, None)
+            active += status in ("QUEUED", "PROCESSING")
+            label = "not uploaded" if not item else (status or "not started").lower()
+            if status in ("PROCESSING", "ERROR") and stage:
+                label += f" ({stage.lower()})"
+            print(f"  {label:36} {book['folder']}")
+        if not wait or not active:
+            return
+        time.sleep(60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("books_dir", type=Path)
+    parser.add_argument("--url", default="http://localhost:8007")
+    parser.add_argument("--only", action="append", help="folder name contains this (repeatable)")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--retry", action="store_true", help="restart failed or stopped alignments")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--wait", action="store_true", help="keep reporting until nothing is queued")
+    args = parser.parse_args()
+
+    books, skipped = find_books(args.books_dir.expanduser())
+    if args.only:
+        wanted = [w.casefold() for w in args.only]
+        books = [b for b in books if any(w in b["folder"].casefold() for w in wanted)]
+        skipped = [s for s in skipped if any(w in s[0].casefold() for w in wanted)]
+    for folder, reason in skipped:
+        print(f"skipping {folder}: {reason}")
+    if not books:
+        sys.exit("No books to upload.")
+
+    if args.dry_run:
+        for book in books:
+            print(f"\n{book['folder']}  [title: {book['title']}]")
+            for path, name in book["tracks"]:
+                print(f"    {name}  <-  {path.parent.name}/")
+        print(f"\n{len(books)} books, {sum(len(b['tracks']) for b in books)} audio files")
+        return
+
+    server = Storyteller(args.url)
+    server.sign_in()
+    if not args.status:
+        failed = []
+        for index, book in enumerate(books, 1):
+            print(f"[{index}/{len(books)}] {book['folder']}", flush=True)
+            try:
+                print("    " + handle(server, book, args.retry) + " " * 10)
+            except Exception as error:
+                failed.append(book["folder"])
+                print(f"    FAILED: {error}")
+        if failed:
+            print("\nFailed:", *failed, sep="\n  ")
+    if args.status or args.wait:
+        report(server, books, args.wait)
+    elif not args.status:
+        print("\nAlignment runs inside Storyteller. Check it with --status.")
+
+
+if __name__ == "__main__":
+    main()
