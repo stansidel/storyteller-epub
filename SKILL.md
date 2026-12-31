@@ -44,7 +44,7 @@ Keep token use low:
 
 1. Run `scripts/storyteller-epub --cover-sheet <output-directory>`. View the single `covers.jpg` once. Do not open pages or covers one by one unless the sheet shows a problem.
 2. Fix from the source first: `--rebuild <book.ocr.json>` with `--cover left|right|full`, `--cover-trim` or `--cover-page N`.
-3. Only if the PDF holds no usable cover (or it is covered in stickers or damaged), search the web for that edition by title, author and series, with one search per book. Show the user the candidate and its source, and ask before downloading. Then apply it with `--cover-image`.
+3. If the files hold no good cover (none at all, a plain text page, stickers or damage), including Word books, do not stop at listing them: look for one online without being asked. Give the search to a subagent, one search per book, by title, author, series and level; it returns links and downloads nothing. Show the user the candidates and their sources, and ask before downloading. Then apply each with `--cover-image`.
 4. Rebuild, then check only the changed books.
 
 ## Review
@@ -64,6 +64,10 @@ Report whether EPUBCheck passed, list any unresolved passages, and provide the f
 ## Delegated review
 
 If the user asks for a delegated review, or to use local or cheaper models, read `references/delegated-review.md` and follow it.
+
+## Headings and non-story text
+
+PDF books have no headings until they are marked: a paragraph in `*.ocr.json` starting `# ` is a chapter heading (listed in the contents), `## ` a subheading, and `~ ` is left out of the EPUB. For an audiobook, leave out activities, word lists, footnotes, captions and translations. `references/delegated-review.md` has a subagent pass that does this.
 
 ## Boundaries
 

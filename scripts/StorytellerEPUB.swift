@@ -625,6 +625,7 @@ func process(_ pdfURL: URL, options: Options) throws -> URL {
 func stylesheet() -> String {
     """
     @charset "UTF-8";
+    h2{text-align:center;margin:2em 0 1em;break-after:avoid}h3{margin:1.5em 0 .5em;break-after:avoid}
     html{-webkit-text-size-adjust:100%}body{margin:5%;font-family:serif;line-height:1.5;color:#111;background:#fff}main{max-width:42em;margin:0 auto}header{margin:18vh 0 3em;text-align:center;break-after:page;page-break-after:always}h1{margin:0 0 .4em;font-size:2.2em;line-height:1.15}.byline{font-style:italic;text-indent:0}p{margin:0 0 .8em;orphans:2;widows:2}section p+p{text-indent:1.2em}[epub|type~="pagebreak"]{display:block;height:0;overflow:hidden}.cover-page{margin:0;padding:0}.cover{position:relative;width:100%;margin:0 auto;text-align:center}.cover img{display:block;width:100%;height:auto}.cover-title{position:absolute;top:4%;left:6%;right:6%;padding:.7em;color:#2d1607;background:rgba(255,245,214,.86);border-radius:.25em}.cover-title h1{font-size:2em}.cover-title p{margin:0;font-size:1.15em}@media(prefers-color-scheme:dark){body{color:#eee;background:#111}}
     """
 }
@@ -872,9 +873,25 @@ func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     let coverSource = bookDir.appendingPathComponent("pages/page-001.jpg")
     guard fm.fileExists(atPath: coverSource.path) else { throw ToolFailure.message("Missing cover page image") }
     try writeCover(draft: draft, pageImage: coverSource, to: imageDir.appendingPathComponent("cover.jpg"))
+    // In the OCR JSON a paragraph may start "# " (chapter heading), "## " (subheading) or "~ " (kept there, left out of the EPUB).
     let pageItems = draft.pages.map { "<li><a href=\"text/story.xhtml#page-\($0.page)\">\($0.page)</a></li>" }.joined()
+    var headings: [String] = []
+    let sections = draft.pages.map { page in
+        let ps = page.paragraphs.map { paragraph -> String in
+            if paragraph.hasPrefix("~ ") { return "" }
+            if paragraph.hasPrefix("## ") { return "<h3>\(html(String(paragraph.dropFirst(3))))</h3>" }
+            if paragraph.hasPrefix("# ") {
+                headings.append(String(paragraph.dropFirst(2)))
+                return "<h2 id=\"heading-\(headings.count)\">\(html(headings[headings.count - 1]))</h2>"
+            }
+            return "<p>\(html(paragraph))</p>"
+        }.joined()
+        return "<section aria-label=\"Original page \(page.page)\"><span id=\"page-\(page.page)\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"\(page.page)\"></span>\(ps)</section>"
+    }.joined()
+    let tocItems = headings.isEmpty ? "<li><a href=\"text/story.xhtml\">\(html(draft.title))</a></li>"
+        : headings.enumerated().map { "<li><a href=\"text/story.xhtml#heading-\($0.offset + 1)\">\(html($0.element))</a></li>" }.joined()
     let nav = """
-    <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="\(html(draft.language))" xml:lang="\(html(draft.language))"><head><title>Contents</title><link rel="stylesheet" href="styles/stylesheet.css" type="text/css"/></head><body><nav epub:type="toc"><h1>Contents</h1><ol><li><a href="text/story.xhtml">\(html(draft.title))</a></li></ol></nav><nav epub:type="page-list" hidden="hidden"><h2>Original pages</h2><ol>\(pageItems)</ol></nav></body></html>
+    <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="\(html(draft.language))" xml:lang="\(html(draft.language))"><head><title>Contents</title><link rel="stylesheet" href="styles/stylesheet.css" type="text/css"/></head><body><nav epub:type="toc"><h1>Contents</h1><ol>\(tocItems)</ol></nav><nav epub:type="page-list" hidden="hidden"><h2>Original pages</h2><ol>\(pageItems)</ol></nav></body></html>
     """
     try nav.write(to: epub.appendingPathComponent("nav.xhtml"), atomically: true, encoding: .utf8)
     let authorMarkup = draft.author.isEmpty ? "" : "<p>\(html(draft.author))</p>"
@@ -882,10 +899,6 @@ func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="\(html(draft.language))" xml:lang="\(html(draft.language))"><head><title>\(html(draft.title))</title><link rel="stylesheet" href="../styles/stylesheet.css" type="text/css"/></head><body class="cover-page" epub:type="cover"><div class="cover"><img src="../images/cover.jpg" alt="First page of \(html(draft.title))"/><div class="cover-title"><h1>\(html(draft.title))</h1>\(authorMarkup)</div></div></body></html>
     """
     try cover.write(to: textDir.appendingPathComponent("cover.xhtml"), atomically: true, encoding: .utf8)
-    let sections = draft.pages.map { page in
-        let ps = page.paragraphs.map { "<p>\(html($0))</p>" }.joined()
-        return "<section aria-label=\"Original page \(page.page)\"><span id=\"page-\(page.page)\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"\(page.page)\"></span>\(ps)</section>"
-    }.joined()
     let byline = draft.author.isEmpty ? "" : "<p class=\"byline\">\(html(draft.author))</p>"
     let story = """
     <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="\(html(draft.language))" xml:lang="\(html(draft.language))"><head><title>\(html(draft.title))</title><link rel="stylesheet" href="../styles/stylesheet.css" type="text/css"/></head><body epub:type="bodymatter"><main epub:type="chapter"><header><h1>\(html(draft.title))</h1>\(byline)</header>\(sections)</main></body></html>

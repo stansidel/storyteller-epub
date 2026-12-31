@@ -2,9 +2,13 @@
 """Mechanical steps of the text-only delegated review. See references/delegated-review.md."""
 import argparse
 import collections
+import concurrent.futures
+import difflib
 import json
+import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -63,12 +67,187 @@ def strip_page_numbers(draft):
     return removed
 
 
+def line_key(line):
+    return line["text"].rstrip("-").strip()
+
+
+def columns_mixed(page):
+    """True if text from the right of a two-page or two-column scan sits inside the left column's text."""
+    lines = page.get("lines") or []
+    # Ollama pages keep Apple Vision's lines, so rebuilding from them would discard the better text.
+    if str(page.get("sourceMode", "")).startswith("ollama"):
+        return False
+    if sum(1 for l in lines if l["x"] < 0.47 and l["x"] + l["width"] > 0.53) > 1:
+        return False
+    text = " ".join(page["paragraphs"])
+    left = [text.find(line_key(l)) for l in lines
+            if l["x"] < 0.4 and l["x"] + l["width"] <= 0.53
+            and len(line_key(l)) > 25 and text.count(line_key(l)) == 1]
+    if len(left) < 5:
+        return False
+    for line in lines:
+        part = line_key(line)
+        if line["x"] >= 0.5 and len(part) > 15:
+            at = [m.start() for m in re.finditer(re.escape(part), text)]
+            if at and all(min(left) < i < max(left) for i in at):
+                return True
+    return False
+
+
+def by_columns(lines):
+    """Paragraphs rebuilt from line positions: the whole left column, then the right."""
+    paragraphs = []
+    for right in (False, True):
+        column = sorted((l for l in lines if (l["x"] >= 0.47) == right
+                         and not re.fullmatch(r"\s*\d{1,3}\s*", l["text"])), key=lambda l: -l["y"])
+        if not column:
+            continue
+        margin = statistics.median(l["x"] for l in column)
+        current = ""
+        for line in column:
+            text = line["text"].strip()
+            if current and line["x"] > margin + 0.008:  # indented: a new paragraph
+                paragraphs.append(current)
+                current = ""
+            current = current[:-1] + text if current.endswith("-") else f"{current} {text}".strip()
+        paragraphs.append(current)
+    return paragraphs
+
+
+QUOTES = str.maketrans("‘’“”\"", "'''''")
+
+
+def tesseract_lines(image, lines):
+    """Tesseract's reading of each of the given Apple Vision lines, cut out and enlarged."""
+    environment = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    width, height = map(int, subprocess.run(["magick", "identify", "-format", "%w %h", str(image)],
+                                            capture_output=True, text=True, check=True).stdout.split())
+
+    def read(line):
+        left = max(0, int((line["x"] - 0.01) * width))
+        top = max(0, int((1 - line["y"] - line["height"] - 0.006) * height))
+        box = f"{int((line['width'] + 0.03) * width)}x{int((line['height'] + 0.012) * height)}+{left}+{top}"
+        strip = subprocess.run(["magick", str(image), "-crop", box, "+repage", "-resize", "300%", "-colorspace",
+                                "Gray", "-bordercolor", "white", "-border", "30", "png:-"],
+                               capture_output=True, check=True).stdout
+        return subprocess.run(["tesseract", "-", "-", "--psm", "7", "-l", "eng"], input=strip,
+                              capture_output=True, check=True, env=environment).stdout.decode().strip()
+
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        return list(pool.map(read, lines))
+
+
+def aligned(source, other):
+    """For each index of source, the matching index of other, or None."""
+    positions = [None] * len(source)
+    matcher = difflib.SequenceMatcher(None, source.translate(QUOTES), other.translate(QUOTES), autojunk=False)
+    for a, b, size in matcher.get_matching_blocks():
+        for k in range(size):
+            positions[a + k] = b + k
+    return positions
+
+
+def printed_mark(apple, at, other):
+    """What the second reading has where Apple Vision read "!": (mark, followed by a quote), or None."""
+    positions = aligned(apple, other)
+    if positions[at] is not None:
+        return None
+    before = [i for i in range(at) if positions[i] is not None]
+    if len(before) < 3 or at - before[-1] > 2:
+        return None
+    after = next((i for i in range(at + 1, len(apple)) if positions[i] is not None), None)
+    end = positions[after] if after is not None else len(other)
+    segment = other[positions[before[-1]] + 1:end].translate(QUOTES).strip()
+    if at and apple[at - 1] in ".?" and segment.startswith("'") and "!" not in segment[:4]:
+        return apple[at - 1], True  # ".!'" where only the full stop and quote are printed
+    mark = re.match(r"[:;]?([.,?])", segment)
+    if not mark or "!" in segment[:4]:
+        return None
+    return mark.group(1), "'" in segment[:4]
+
+
+def fix_exclamations(book, draft):
+    """Apple Vision often reads a printed .' as ! . Change a "!" only where Tesseract reads another mark."""
+    changed = 0
+    for page in draft["pages"]:
+        lines = page.get("lines") or []
+        image = book / "pages" / f"page-{page['page']:03d}.jpg"
+        if not any("!" in l["text"] for l in lines) or not any("!" in t for t in page["paragraphs"]):
+            continue
+        if str(page.get("sourceMode", "")).startswith("ollama") or not image.exists():
+            continue
+        suspects = [l for l in lines if "!" in l["text"]]
+        text = "\n".join(page["paragraphs"])
+        source = " ".join(l["text"] for l in lines)
+        where = aligned(source, text)
+        starts, offset = {}, 0
+        for line in lines:
+            starts[id(line)] = offset
+            offset += len(line["text"]) + 1
+        edits = {}
+        for line, other in zip(suspects, tesseract_lines(image, suspects)):
+            for match in re.finditer("!", line["text"]):
+                found = printed_mark(line["text"], match.start(), other)
+                at = where[starts[id(line)] + match.start()]
+                if found and at is not None and text[at] == "!":
+                    edits[at] = found
+        for at in sorted(edits, reverse=True):
+            mark, quote = edits[at]
+            start, rest = at, text[at + 1:]
+            if start and text[start - 1] == mark:  # ".!'" holds the mark already
+                mark = ""
+            if quote and not rest.startswith(("'", '"', "’", "”")) and (not rest or rest[0].isspace()):
+                rest = "'" + rest
+            text = text[:start] + mark + rest
+            changed += 1
+        page["paragraphs"] = text.split("\n") if page["paragraphs"] else []
+    return changed
+
+
+def can_check_marks():
+    return bool(shutil.which("tesseract") and shutil.which("magick"))
+
+
+def punctuation(args):
+    """Fix misread exclamation marks in books already converted or reviewed, and rebuild them."""
+    if not can_check_marks():
+        sys.exit("Needs Tesseract and ImageMagick (brew install tesseract imagemagick)")
+    for book in books(args.root):
+        ocr = ocr_file(book)
+        if not ocr:
+            continue
+        draft = load(ocr)
+        changed = fix_exclamations(book, draft)
+        if not changed:
+            continue
+        previous = ocr.read_bytes()
+        save(ocr, draft)
+        run = subprocess.run([str(CONVERTER), "--rebuild", str(ocr)], capture_output=True, text=True)
+        if run.returncode != 0:
+            ocr.write_bytes(previous)
+            print(f"{book.name}: not changed, rebuild failed: {run.stderr.strip()[-300:]}")
+            continue
+        validation = next(book.glob("*.validation.txt")).read_text(encoding="utf-8")
+        status = "passed" if "EPUBCheck exit status: 0" in validation else "NOT passed"
+        print(f"{book.name}: {changed} exclamation marks corrected, EPUBCheck {status}", flush=True)
+
+
 def prepare(args):
     args.work.mkdir(parents=True, exist_ok=True)
     count = 0
     for book in books(args.root):
         ocr = ocr_file(book)
-        if not ocr or (record_file(ocr).exists() and not args.again):
+        if not ocr:
+            continue
+        record = record_file(ocr)
+        if record.exists() and not args.again:
+            continue
+        task = args.work / book.name
+        fixes = task / "fixes.json"
+        # An unfinished task may have a proofreader still working, or fixes not yet applied.
+        if (task / "task.json").exists() and (
+                not record.exists() or (fixes.exists() and fixes.stat().st_mtime > record.stat().st_mtime)):
+            print(f"{task}  (skipped: prepared but not applied; delete the folder to prepare it again)")
             continue
         if args.limit and count >= args.limit:
             break
@@ -77,9 +256,15 @@ def prepare(args):
         if not backup.exists():
             shutil.copyfile(ocr, backup)
         draft = load(ocr)
+        reordered = []
+        if not record.exists():  # never rebuild reviewed text: that would undo its fixes
+            for page in draft["pages"]:
+                if columns_mixed(page):
+                    page["paragraphs"] = by_columns(page["lines"])
+                    reordered.append(page["page"])
+        marks = fix_exclamations(book, draft) if can_check_marks() else "not checked, no Tesseract or ImageMagick"
         removed = strip_page_numbers(draft)
         save(ocr, draft)
-        task = args.work / book.name
         task.mkdir(exist_ok=True)
         lines = []
         for page in draft["pages"]:
@@ -87,9 +272,177 @@ def prepare(args):
             lines += [f"[{i}] {text}" for i, text in enumerate(page["paragraphs"])]
         (task / "text.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         save(task / "task.json", {"book": str(book.resolve()), "pageImages": str((book / "pages").resolve())})
-        (task / "fixes.json").unlink(missing_ok=True)
-        print(f"{task}  ({len(draft['pages'])} pages, {removed} page numbers removed)")
+        fixes.unlink(missing_ok=True)
+        print(f"{task}  ({len(draft['pages'])} pages, {removed} page numbers removed, "
+              f"columns rebuilt on pages {reordered or 'none'}, exclamation marks corrected: {marks})")
     print(f"{count} book(s) prepared")
+
+
+MARK = re.compile(r"^(~|##|#) ")
+
+
+def page_units(page):
+    """The page's text cut where its printed lines start, so that single lines can be classified."""
+    paragraphs = [MARK.sub("", p) for p in page["paragraphs"]]
+    text = "\n".join(paragraphs)
+    plain = text.translate(QUOTES)
+    cuts = {0: None}
+    offset = 0
+    for paragraph in paragraphs:
+        cuts[offset] = None
+        offset += len(paragraph) + 1
+    lines = page.get("lines") or []
+    columns = {side: [l["x"] for l in lines if (l["x"] >= 0.47) == side] for side in (False, True)}
+    margin = {side: statistics.median(found) for side, found in columns.items() if found}
+    height = statistics.median(l["height"] for l in lines) if lines else 0
+    matcher = difflib.SequenceMatcher(None, "", "", autojunk=False)
+    matcher.set_seq2(plain)
+    for line in lines:
+        words = line["text"].translate(QUOTES).strip()
+        at = plain.find(words[:18]) if words else -1
+        if at < 0 and len(words) > 3:
+            matcher.set_seq1(words)
+            best = matcher.find_longest_match(0, len(words), 0, len(plain))
+            if best.size >= max(4, len(words) // 3):
+                at = max(0, best.b - best.a)
+        if at < 0:
+            continue
+        while at > 0 and not plain[at - 1].isspace():
+            at -= 1
+        side = line["x"] >= 0.47
+        flags = ("R" if side else "") + ("B" if line["height"] > 1.3 * height else "")
+        if 0.012 < line["x"] - margin[side] < 0.08:
+            flags += ">"
+        if cuts.get(at) is None:
+            cuts[at] = flags
+    starts = sorted(cuts)
+    units = []
+    for start, end in zip(starts, starts[1:] + [len(text)]):
+        part = text[start:end].strip()
+        if part:
+            new = start == 0 or text[start - 1] == "\n" or ">" in (cuts[start] or "")
+            units.append({"text": part, "flags": cuts[start] or "", "new": new})
+    return units
+
+
+def layout(args):
+    """Export reviewed books line by line, for marking headings and text that is not part of the story."""
+    args.work.mkdir(parents=True, exist_ok=True)
+    for book in books(args.root):
+        ocr = ocr_file(book)
+        task = args.work / book.name
+        if not ocr or (task / "units.json").exists():
+            continue
+        draft = load(ocr)
+        if any(MARK.match(p) for page in draft["pages"] for p in page["paragraphs"]) and not args.again:
+            continue
+        pages, out, number = {}, [], 0
+        for page in draft["pages"]:
+            out.append(f"=== page {page['page']}")
+            pages[page["page"]] = page_units(page)
+            for unit in pages[page["page"]]:
+                number += 1
+                unit["id"] = number
+                out.append(f"{number}\t{unit['flags']}\t{unit['text']}")
+        task.mkdir(exist_ok=True)
+        (task / "lines.txt").write_text("\n".join(out) + "\n", encoding="utf-8")
+        save(task / "units.json", {"book": str(book.resolve()), "pageImages": str((book / "pages").resolve()),
+                                   "pages": pages})
+        print(f"{task}  ({number} lines)")
+
+
+def ids(ranges):
+    found = set()
+    for item in ranges:
+        first, _, last = str(item).partition("-")
+        found.update(range(int(first), int(last or first) + 1))
+    return found
+
+
+def layout_apply(args):
+    problems = 0
+    for task in args.tasks:
+        try:
+            data = load(task / "units.json")
+            marks = load(task / "marks.json")
+            book = Path(data["book"])
+            ocr = ocr_file(book)
+            draft = load(ocr)
+            omit = ids(marks.get("omit", []))
+            if marks.get("omit_right_pages"):
+                omit |= {u["id"] for units in data["pages"].values() for u in units if "R" in u["flags"]}
+            heading = {}
+            titles = {}
+            for key, prefix in (("chapters", "# "), ("subheadings", "## ")):
+                for group, item in enumerate(marks.get(key, [])):
+                    if isinstance(item, dict):  # a title written out, e.g. a number printed as a graphic
+                        titles[(prefix, key, group)] = item["title"]
+                        item = item["ids"]
+                    found = sorted(ids([item]))
+                    # A heading is a line or two; a long range is a whole chapter, headed by its first line.
+                    for number in found if len(found) <= 3 or (prefix, key, group) in titles else found[:1]:
+                        heading[number] = (prefix, key, group)
+            breaks = ids(marks.get("breaks", []))
+            dropped = 0
+            for page in draft["pages"]:
+                paragraphs, last, story, written = [], None, None, set()
+                units = [dict(u) for u in data["pages"][str(page["page"])]]
+                for move in marks.get("moved_headings", []):
+                    by_id = {u["id"]: u for u in units}
+                    source, target = by_id.get(move["from"]), by_id.get(move["before"])
+                    if source and target and move["text"] in source["text"]:
+                        source["text"] = " ".join(source["text"].replace(move["text"], "", 1).split())
+                        units.insert(units.index(target), {"id": None, "text": move["text"], "flags": "", "new": True})
+                for unit in units:
+                    if not unit["text"]:
+                        continue
+                    number = unit["id"]
+                    kind = ("## ", "moved", unit["text"]) if number is None \
+                        else ("~ ",) if number in omit else heading.get(number, ("",))
+                    dropped += number in omit
+                    # A sentence cut by a picture, a footnote or an uneven margin continues the story paragraph.
+                    unfinished = kind == ("",) and story is not None and unit["text"][:1].islower() \
+                        and not paragraphs[story].rstrip().endswith((".", "?", "!", "'", '"', "’", "”"))
+                    if unfinished:
+                        index = story
+                    elif kind != last or (kind in (("",), ("~ ",)) and (unit["new"] or number in breaks)):
+                        paragraphs.append(kind[0])
+                        index = len(paragraphs) - 1
+                    else:
+                        index = len(paragraphs) - 1
+                    before, text = paragraphs[index], unit["text"]
+                    if kind in titles:
+                        text = "" if kind in written else titles[kind]
+                        written.add(kind)
+                    elif kind[0] in ("# ", "## ") and before == kind[0]:
+                        text = text.lstrip("•·■ ")
+                    if before == kind[0]:
+                        paragraphs[index] += text
+                    elif text and before.endswith("-") and text[:1].islower():
+                        paragraphs[index] = before[:-1] + text
+                    elif text:
+                        paragraphs[index] += " " + text
+                    if kind == ("",):
+                        story = index
+                    elif kind[0] in ("# ", "## "):
+                        story = None
+                    last = kind
+                page["paragraphs"] = [re.sub(r"^# CHAPTER\b", "# Chapter", p) for p in paragraphs]
+            previous = ocr.read_bytes()
+            save(ocr, draft)
+            run = subprocess.run([str(CONVERTER), "--rebuild", str(ocr)], capture_output=True, text=True)
+            if run.returncode != 0:
+                ocr.write_bytes(previous)
+                raise RuntimeError("rebuild failed: " + run.stderr.strip()[-300:])
+            validation = next(book.glob("*.validation.txt")).read_text(encoding="utf-8")
+            status = "passed" if "EPUBCheck exit status: 0" in validation else "NOT passed"
+            headings = [p[2:] for page in draft["pages"] for p in page["paragraphs"] if p.startswith("# ")]
+            print(f"{book.name}: {dropped} lines left out, EPUBCheck {status}, "
+                  f"{len(headings)} chapters: {' | '.join(headings)}")
+        except Exception as error:
+            problems += 1
+            print(f"{task.name}: not applied ({error!r})")
+    return 1 if problems else 0
 
 
 def apply_fixes(draft, fixes):
@@ -170,6 +523,17 @@ def main():
     a = commands.add_parser("apply", help="apply fixes.json, rebuild and record")
     a.add_argument("tasks", type=Path, nargs="+")
     a.set_defaults(run=apply)
+    m = commands.add_parser("punctuation", help="fix misread exclamation marks (needs Tesseract and ImageMagick)")
+    m.add_argument("root", type=Path)
+    m.set_defaults(run=punctuation)
+    l = commands.add_parser("layout", help="export reviewed books for marking headings and non-story text")
+    l.add_argument("root", type=Path)
+    l.add_argument("--work", type=Path, required=True)
+    l.add_argument("--again", action="store_true", help="include books already marked")
+    l.set_defaults(run=layout)
+    y = commands.add_parser("layout-apply", help="apply marks.json and rebuild")
+    y.add_argument("tasks", type=Path, nargs="+")
+    y.set_defaults(run=layout_apply)
     r = commands.add_parser("report", help="list what is reviewed and pending")
     r.add_argument("root", type=Path)
     r.set_defaults(run=report)
