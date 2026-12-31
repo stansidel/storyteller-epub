@@ -41,6 +41,9 @@ struct BookDraft: Codable {
     var language: String
     var createdAt: String
     var pages: [OCRPage]
+    var cover: String? = nil
+    var coverPage: Int? = nil
+    var coverTrim: Bool? = nil
 }
 
 struct Options {
@@ -51,9 +54,15 @@ struct Options {
     var confidence: Float = 0.78
     var preferNativeText = false
     var recursive = false
+    var word = false
     var title: String?
     var author: String?
     var rebuild: URL?
+    var cover: String?
+    var coverImage: URL?
+    var coverPage: Int?
+    var coverTrim = false
+    var coverSheet: URL?
     var inputs: [URL] = []
 }
 
@@ -62,8 +71,10 @@ func usage() -> String {
     Storyteller EPUB \(toolVersion)
 
     Usage:
-      storyteller-epub [options] <file.pdf|directory> [...]
+      storyteller-epub [options] <file.pdf|file.doc|file.docx|directory> [...]
       storyteller-epub --rebuild <book.ocr.json>
+
+    A file named "Author - Title" (split at the first " - ") sets the title and author.
 
     Options:
       --output DIR              Output root (default: ./output)
@@ -72,8 +83,15 @@ func usage() -> String {
       --confidence NUMBER       Warning threshold from 0 to 1 (default: 0.78)
       --prefer-native-text      Use embedded PDF text when present
       --recursive               Search input directories recursively
-      --title TEXT              Override title (single PDF only)
-      --author TEXT             Override author (single PDF only)
+      --word                    Take Word files, not PDFs, from input directories
+      --title TEXT              Override title (single book only)
+      --author TEXT             Override author (single book only)
+      --cover SIDE              Front cover of a two-page first PDF page:
+                                auto (default), left, right, or full (no crop)
+      --cover-page N            Take the cover from PDF page N
+      --cover-image FILE        Use this picture as the cover (single book; also Word)
+      --cover-trim              Cut blank paper margins off the cover
+      --cover-sheet DIR         Draw every cover under an output folder on one image
       --rebuild FILE            Rebuild EPUB after editing OCR JSON
       --help                    Show this help
     """
@@ -106,6 +124,19 @@ func parseOptions() throws -> Options {
             result.confidence = number
         case "--prefer-native-text": result.preferNativeText = true
         case "--recursive": result.recursive = true
+        case "--word": result.word = true
+        case "--cover":
+            let side = try value(after: arg).lowercased()
+            guard ["auto", "left", "right", "full"].contains(side) else {
+                throw ToolFailure.message("--cover must be auto, left, right, or full")
+            }
+            result.cover = side
+        case "--cover-page":
+            guard let number = Int(try value(after: arg)), number >= 1 else { throw ToolFailure.message("--cover-page must be 1 or more") }
+            result.coverPage = number
+        case "--cover-image": result.coverImage = URL(fileURLWithPath: try value(after: arg)).standardizedFileURL
+        case "--cover-trim": result.coverTrim = true
+        case "--cover-sheet": result.coverSheet = URL(fileURLWithPath: try value(after: arg)).standardizedFileURL
         case "--title": result.title = try value(after: arg)
         case "--author": result.author = try value(after: arg)
         case "--rebuild": result.rebuild = URL(fileURLWithPath: try value(after: arg)).standardizedFileURL
@@ -115,9 +146,9 @@ func parseOptions() throws -> Options {
         }
         index += 1
     }
-    if result.rebuild == nil && result.inputs.isEmpty { throw ToolFailure.message(usage()) }
+    if result.rebuild == nil && result.coverSheet == nil && result.inputs.isEmpty { throw ToolFailure.message(usage()) }
     if result.inputs.count > 1 && (result.title != nil || result.author != nil) {
-        throw ToolFailure.message("--title and --author can only be used with one PDF")
+        throw ToolFailure.message("--title and --author can only be used with one book")
     }
     return result
 }
@@ -352,19 +383,26 @@ func recognizeWithTesseract(_ image: CGImage, language: String, threshold: Float
     return (ordered, warnings, columns)
 }
 
-func pdfFiles(from inputs: [URL], recursive: Bool) throws -> [URL] {
+let wordExtensions: Set<String> = ["doc", "docx"]
+
+func bookFiles(from inputs: [URL], recursive: Bool, word: Bool) throws -> [URL] {
+    let wanted: Set<String> = word ? wordExtensions : ["pdf"]
+    // Word leaves "~$name.docx" lock files beside open documents.
+    func matches(_ file: URL) -> Bool {
+        wanted.contains(file.pathExtension.lowercased()) && !file.lastPathComponent.hasPrefix("~$")
+    }
     let fm = FileManager.default
     var result: [URL] = []
     for input in inputs {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: input.path, isDirectory: &isDir) else { throw ToolFailure.message("Input not found: \(input.path)") }
         if !isDir.boolValue {
-            if input.pathExtension.lowercased() == "pdf" { result.append(input) }
+            if wordExtensions.union(["pdf"]).contains(input.pathExtension.lowercased()) { result.append(input) }
         } else if recursive, let iterator = fm.enumerator(at: input, includingPropertiesForKeys: [.isRegularFileKey]) {
-            for case let file as URL in iterator where file.pathExtension.lowercased() == "pdf" { result.append(file) }
+            for case let file as URL in iterator where matches(file) { result.append(file) }
         } else {
             result += try fm.contentsOfDirectory(at: input, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension.lowercased() == "pdf" }
+                .filter(matches)
         }
     }
     return Array(Set(result.map(\.standardizedFileURL))).sorted { $0.path < $1.path }
@@ -376,16 +414,27 @@ func writeJSON(_ draft: BookDraft, to url: URL) throws {
     try encoder.encode(draft).write(to: url, options: .atomic)
 }
 
+/// Splits "Author - Title" at the first " - ", ignoring a trailing note in parentheses.
+func splitAuthorTitle(_ name: String) -> (title: String, author: String)? {
+    let trimmed = name.replacingOccurrences(of: "\\s*\\([^)]*\\)\\s*$", with: "", options: .regularExpression)
+    guard let dash = trimmed.range(of: " - ") else { return nil }
+    return (String(trimmed[dash.upperBound...]), String(trimmed[..<dash.lowerBound]))
+}
+
 func process(_ pdfURL: URL, options: Options) throws -> URL {
     guard let document = PDFDocument(url: pdfURL), document.pageCount > 0 else { throw ToolFailure.message("Could not open PDF: \(pdfURL.path)") }
     let attrs = document.documentAttributes ?? [:]
     let metadataTitle = attrs[PDFDocumentAttribute.titleAttribute] as? String
     let metadataAuthor = attrs[PDFDocumentAttribute.authorAttribute] as? String
-    let title = cleanSpaces(options.title ?? metadataTitle ?? pdfURL.deletingPathExtension().lastPathComponent)
-    let author = cleanSpaces(options.author ?? metadataAuthor ?? "")
+    // An "Author - Title" file name is deliberate; PDF metadata is often wrong or empty.
+    let fileName = pdfURL.deletingPathExtension().lastPathComponent
+    let named = splitAuthorTitle(fileName)
+    let title = cleanSpaces(options.title ?? named?.title ?? metadataTitle ?? fileName)
+    let author = cleanSpaces(options.author ?? named?.author ?? metadataAuthor ?? "")
     let bookDir = options.output.appendingPathComponent(slug(title))
     let pagesDir = bookDir.appendingPathComponent("pages")
     try FileManager.default.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    if let image = options.coverImage { try saveCustomCover(image, in: bookDir) }
     var pages: [OCRPage] = []
     print("Processing \(pdfURL.lastPathComponent) (\(document.pageCount) pages)")
     for index in 0..<document.pageCount {
@@ -420,7 +469,7 @@ func process(_ pdfURL: URL, options: Options) throws -> URL {
         print("  page \(pageNumber): \(output.paragraphs.count) paragraphs, \(output.warnings.count) warnings")
     }
     let draft = BookDraft(toolVersion: toolVersion, sourcePDF: pdfURL.path, title: title, author: author,
-                          language: options.language, createdAt: isoNow(), pages: pages)
+                          language: options.language, createdAt: isoNow(), pages: pages, cover: options.cover, coverPage: options.coverPage, coverTrim: options.coverTrim ? true : nil)
     let jsonURL = bookDir.appendingPathComponent("\(slug(title)).ocr.json")
     try writeJSON(draft, to: jsonURL)
     try buildOutputs(draft: draft, jsonURL: jsonURL, bookDir: bookDir)
@@ -479,6 +528,172 @@ func reviewHTML(draft: BookDraft, validation: String, to url: URL) throws {
     try content.write(to: url, atomically: true, encoding: .utf8)
 }
 
+/// Share of pixels that are clearly not paper. Edges are skipped because scans often have dark borders.
+func inkFraction(_ image: CGImage) -> Double {
+    let size = 100
+    var pixels = [UInt8](repeating: 255, count: size * size)
+    pixels.withUnsafeMutableBytes { buffer in
+        let context = CGContext(data: buffer.baseAddress, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        context?.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+    }
+    var ink = 0
+    for y in 8..<92 { for x in 8..<92 where pixels[y * size + x] < 225 { ink += 1 } }
+    return Double(ink) / Double(84 * 84)
+}
+
+/// A scan of an opened-out cover holds the back and the front side by side.
+/// The back carries the blurb, so the half with less text is taken as the front.
+func frontCover(of image: CGImage, side: String, language: String) -> CGImage {
+    let width = image.width, height = image.height
+    if side == "full" || (side == "auto" && Double(width) < Double(height) * 1.15) { return image }
+    guard let left = image.cropping(to: CGRect(x: 0, y: 0, width: width / 2, height: height)),
+          let right = image.cropping(to: CGRect(x: width - width / 2, y: 0, width: width / 2, height: height)) else { return image }
+    if side == "left" { return left }
+    if side == "right" { return right }
+    let leftInk = inkFraction(left), rightInk = inkFraction(right)
+    if min(leftInk, rightInk) < 0.005 { return leftInk > rightInk ? left : right }
+    func characters(_ half: CGImage) -> Int? {
+        guard let result = try? recognize(half, language: language, threshold: 0) else { return nil }
+        return result.0.reduce(0) { $0 + $1.text.count }
+    }
+    guard let leftText = characters(left), let rightText = characters(right) else {
+        fputs("Could not read the cover text; using the right half. Set --cover to override.\n", stderr)
+        return right
+    }
+    let chosen = leftText < rightText ? "left" : "right"
+    print("  two-page cover: using the \(chosen) half (override with --cover)")
+    return chosen == "left" ? left : right
+}
+
+/// Keeps a user-supplied cover beside the book, so later rebuilds use it too.
+func saveCustomCover(_ source: URL, in bookDir: URL) throws {
+    guard let rep = NSBitmapImageRep(data: try Data(contentsOf: source)),
+          let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
+        throw ToolFailure.message("Could not read the cover image: \(source.path)")
+    }
+    try FileManager.default.createDirectory(at: bookDir, withIntermediateDirectories: true)
+    try data.write(to: bookDir.appendingPathComponent("custom-cover.jpg"), options: .atomic)
+}
+
+/// Grey level and colourfulness of a small copy of the image.
+func sample(_ image: CGImage) -> (gray: [Int], colored: Double) {
+    let size = 100
+    var pixels = [UInt8](repeating: 255, count: size * size * 4)
+    pixels.withUnsafeMutableBytes { buffer in
+        let context = CGContext(data: buffer.baseAddress, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        context?.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+    }
+    var gray: [Int] = []
+    var colored = 0
+    for i in stride(from: 0, to: pixels.count, by: 4) {
+        let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+        gray.append((r + g + b) / 3)
+        if max(r, g, b) - min(r, g, b) > 50 { colored += 1 }
+    }
+    return (gray, Double(colored) / Double(size * size))
+}
+
+/// Blank paper on each side, as fractions of the image: left, right, top, bottom.
+func blankMargins(_ gray: [Int]) -> [Double] {
+    func blank(_ indexes: [Int]) -> Bool { indexes.filter { gray[$0] < 225 }.count <= 2 }
+    var columns: [Bool] = [], rows: [Bool] = []
+    for line in 0..<100 {
+        columns.append(blank((0..<100).map { (row: Int) -> Int in row * 100 + line }))
+        rows.append(blank((0..<100).map { (column: Int) -> Int in line * 100 + column }))
+    }
+    func leading(_ values: [Bool]) -> Double { Double(values.firstIndex(of: false) ?? values.count) / 100 }
+    return [leading(columns), leading(columns.reversed()), leading(rows), leading(rows.reversed())]
+}
+
+func trimmed(_ image: CGImage) -> CGImage {
+    let m = blankMargins(sample(image).gray), w = Double(image.width), h = Double(image.height)
+    guard m[0] + m[1] < 0.9, m[2] + m[3] < 0.9 else { return image }
+    return image.cropping(to: CGRect(x: m[0] * w, y: m[2] * h, width: (1 - m[0] - m[1]) * w, height: (1 - m[2] - m[3]) * h)) ?? image
+}
+
+/// Cheap local checks. They cannot see stickers, damage or a wrong picture; the cover sheet is for that.
+func coverWarnings(_ image: CGImage) -> [String] {
+    let (gray, colored) = sample(image)
+    var warnings: [String] = []
+    if colored < 0.01 && Double(gray.filter { $0 >= 225 }.count) > 0.8 * Double(gray.count) {
+        warnings.append("cover looks like a plain text page; try --cover-page or --cover-image")
+    } else if blankMargins(gray).contains(where: { $0 >= 0.04 }) {
+        warnings.append("cover has blank margins; consider --cover-trim")
+    }
+    if max(image.width, image.height) < 800 { warnings.append("cover is low resolution (\(image.width)x\(image.height))") }
+    return warnings
+}
+
+func coverSheet(_ root: URL) throws {
+    let fm = FileManager.default
+    let books = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        .filter { fm.fileExists(atPath: $0.appendingPathComponent("\($0.lastPathComponent).epub").path) }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    guard !books.isEmpty else { throw ToolFailure.message("No books found in \(root.path)") }
+    let columns = 6, cellWidth = 200, cellHeight = 280
+    let width = columns * cellWidth, height = (books.count + columns - 1) / columns * cellHeight
+    guard let canvas = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 4,
+                                        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+        throw ToolFailure.message("Could not create the cover sheet")
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
+    NSColor.gray.setFill(); NSRect(x: 0, y: 0, width: width, height: height).fill()
+    for (index, book) in books.enumerated() {
+        let x = (index % columns) * cellWidth, y = height - (index / columns + 1) * cellHeight
+        let unzip = Process(), pipe = Pipe()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-p", book.appendingPathComponent("\(book.lastPathComponent).epub").path, "EPUB/images/cover.jpg"]
+        unzip.standardOutput = pipe; unzip.standardError = Pipe()
+        try unzip.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile(); unzip.waitUntilExit()
+        if let cover = NSBitmapImageRep(data: data)?.cgImage {
+            let scale = min(Double(cellWidth - 8) / Double(cover.width), Double(cellHeight - 26) / Double(cover.height))
+            NSGraphicsContext.current?.cgContext.draw(cover, in: CGRect(x: Double(x + 4), y: Double(y + 4), width: Double(cover.width) * scale, height: Double(cover.height) * scale))
+            print("\(index + 1). \(book.lastPathComponent)\(coverWarnings(cover).map { " — " + $0 }.joined())")
+        } else {
+            print("\(index + 1). \(book.lastPathComponent) — no cover")
+        }
+        ("\(index + 1)" as NSString).draw(at: NSPoint(x: x + 6, y: y + cellHeight - 20),
+                                          withAttributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor.white])
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let sheet = root.appendingPathComponent("covers.jpg")
+    guard let data = canvas.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+        throw ToolFailure.message("Could not save the cover sheet")
+    }
+    try data.write(to: sheet, options: .atomic)
+    print("Cover sheet: \(sheet.path)")
+}
+
+func writeCover(draft: BookDraft, pageImage: URL, to url: URL) throws {
+    let custom = pageImage.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("custom-cover.jpg")
+    if FileManager.default.fileExists(atPath: custom.path) {
+        try FileManager.default.copyItem(at: custom, to: url)
+        return
+    }
+    // Render from the PDF for resolution; fall back to the review image if the PDF has moved.
+    var image: CGImage?
+    let number = draft.coverPage ?? 1
+    let document = PDFDocument(url: URL(fileURLWithPath: draft.sourcePDF))
+    if let document, let page = document.page(at: number - 1) {
+        image = try withExtendedLifetime(document) { try render(page, dpi: 200) }
+    } else {
+        let review = pageImage.deletingLastPathComponent().appendingPathComponent(String(format: "page-%03d.jpg", number))
+        image = (try? Data(contentsOf: review)).flatMap { NSBitmapImageRep(data: $0)?.cgImage }
+    }
+    guard let source = image else { throw ToolFailure.message("Could not create the cover from page \(number)") }
+    var front = frontCover(of: source, side: draft.cover ?? "auto", language: draft.language)
+    if draft.coverTrim == true { front = trimmed(front) }
+    for warning in coverWarnings(front) { print("  warning: \(warning)") }
+    guard let data = NSBitmapImageRep(cgImage: front).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
+        throw ToolFailure.message("Could not create the cover image")
+    }
+    try data.write(to: url, options: .atomic)
+}
+
 func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     let fm = FileManager.default
     let stem = slug(draft.title)
@@ -497,7 +712,7 @@ func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     try container.write(to: metaInf.appendingPathComponent("container.xml"), atomically: true, encoding: .utf8)
     let coverSource = bookDir.appendingPathComponent("pages/page-001.jpg")
     guard fm.fileExists(atPath: coverSource.path) else { throw ToolFailure.message("Missing cover page image") }
-    try fm.copyItem(at: coverSource, to: imageDir.appendingPathComponent("cover.jpg"))
+    try writeCover(draft: draft, pageImage: coverSource, to: imageDir.appendingPathComponent("cover.jpg"))
     let pageItems = draft.pages.map { "<li><a href=\"text/story.xhtml#page-\($0.page)\">\($0.page)</a></li>" }.joined()
     let nav = """
     <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="\(html(draft.language))" xml:lang="\(html(draft.language))"><head><title>Contents</title><link rel="stylesheet" href="styles/stylesheet.css" type="text/css"/></head><body><nav epub:type="toc"><h1>Contents</h1><ol><li><a href="text/story.xhtml">\(html(draft.title))</a></li></ol></nav><nav epub:type="page-list" hidden="hidden"><h2>Original pages</h2><ol>\(pageItems)</ol></nav></body></html>
@@ -537,21 +752,176 @@ func buildOutputs(draft: BookDraft, jsonURL: URL, bookDir: URL) throws {
     print(validation.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
-func rebuild(_ jsonURL: URL) throws {
-    let draft = try JSONDecoder().decode(BookDraft.self, from: Data(contentsOf: jsonURL))
+struct WordSection {
+    var heading: String?
+    var part: String?
+    var paragraphs: [String]
+}
+
+func matches(_ value: String, _ pattern: String) -> Bool {
+    value.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// Word's own title and author properties are often stale ("Introduction", the last editor),
+/// so take them from an "Author - Title" file or folder name instead.
+func wordTitleAndAuthor(_ url: URL) -> (title: String, author: String) {
+    let file = url.deletingPathExtension().lastPathComponent
+    if let named = splitAuthorTitle(file) { return named }
+    // Use the folder only when it is evidently about this file.
+    if let folder = splitAuthorTitle(url.deletingLastPathComponent().lastPathComponent),
+       folder.title.localizedCaseInsensitiveContains(file) || file.localizedCaseInsensitiveContains(folder.title) {
+        return folder
+    }
+    return (file, "")
+}
+
+let chapterPattern = "^chapter\\s*(\\d+|[ivxl]+\\b)"
+let partPattern = "^part\\s+(\\d+|one|two|three|four|five|six|[ivx]+)\\b"
+
+func wordParagraphs(_ url: URL) throws -> [String] {
+    let text = try NSAttributedString(url: url, options: [:], documentAttributes: nil).string
+    var lines = text.components(separatedBy: .newlines).map { line -> String in
+        let visible = line.unicodeScalars.filter { ($0.value >= 0x20 || $0 == "\t") && $0.value != 0xFFFC && $0.value != 0xFFFE && $0.value != 0xFFFF }
+        return cleanSpaces(String(String.UnicodeScalarView(visible)))
+    }
+    // Headers and footers arrive after the body, starting at the first page-number field.
+    let lastChapter = lines.lastIndex { matches($0, chapterPattern) } ?? 0
+    if let footer = lines[lastChapter...].firstIndex(where: { matches($0, "^PAGE(\\s+\\d+)?$") }) {
+        lines.removeSubrange(footer...)
+    }
+    return lines.filter { line in
+        !line.isEmpty
+            && !matches(line, "HYPERLINK \\\\l|PAGEREF |^TOC \\\\")   // table of contents fields
+            && !matches(line, "^(PAGE\\s*)?\\d+$")                    // page numbers
+    }
+}
+
+func wordSections(_ paragraphs: [String]) -> [WordSection] {
+    var sections: [WordSection] = []
+    var current = WordSection(paragraphs: [])
+    var pendingPart: String?
+    for line in paragraphs {
+        let short = line.count <= 80
+        if short && matches(line, partPattern) {
+            pendingPart = line
+        } else if short && (matches(line, chapterPattern) || matches(line, "^(introduction|activities)$")) {
+            if current.heading != nil || !current.paragraphs.isEmpty { sections.append(current) }
+            let spaced = line.replacingOccurrences(of: "^(chapter\\s*\\d+)(?=[^\\d\\s:.])", with: "$1 ", options: [.regularExpression, .caseInsensitive])
+            current = WordSection(heading: spaced, part: pendingPart, paragraphs: [])
+            pendingPart = nil
+        } else {
+            current.paragraphs.append(line)
+        }
+    }
+    if let part = pendingPart { current.paragraphs.append(part) }
+    if current.heading != nil || !current.paragraphs.isEmpty { sections.append(current) }
+    return sections
+}
+
+func processWord(_ url: URL, options: Options) throws -> URL {
+    let named = wordTitleAndAuthor(url)
+    let title = cleanSpaces(options.title ?? named.title)
+    let author = cleanSpaces(options.author ?? named.author)
+    let stem = slug(title)
+    let fm = FileManager.default
+    let bookDir = options.output.appendingPathComponent(stem)
+    if fm.fileExists(atPath: bookDir.appendingPathComponent("\(stem).ocr.json").path) {
+        throw ToolFailure.message("\(bookDir.path) already holds a PDF conversion; choose another --output")
+    }
+    print("Processing \(url.lastPathComponent)")
+    let sections = wordSections(try wordParagraphs(url))
+    guard !sections.isEmpty else { throw ToolFailure.message("No text found in \(url.path)") }
+
+    let stage = bookDir.appendingPathComponent(".epub-stage")
+    if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
+    let metaInf = stage.appendingPathComponent("META-INF")
+    let epub = stage.appendingPathComponent("EPUB")
+    let textDir = epub.appendingPathComponent("text")
+    let styleDir = epub.appendingPathComponent("styles")
+    for dir in [metaInf, textDir, styleDir] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+    try Data("application/epub+zip".utf8).write(to: stage.appendingPathComponent("mimetype"))
+    let container = """
+    <?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+    """
+    try container.write(to: metaInf.appendingPathComponent("container.xml"), atomically: true, encoding: .utf8)
+
+    let language = html(options.language)
+    func page(_ pageTitle: String, styles: String, body: String) -> String {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE html><html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" lang=\"\(language)\" xml:lang=\"\(language)\"><head><title>\(html(pageTitle))</title><link rel=\"stylesheet\" href=\"\(styles)\" type=\"text/css\"/></head><body>\(body)</body></html>"
+    }
+    var toc = "", manifest = "", spine = "", coverMeta = ""
+    if let image = options.coverImage { try saveCustomCover(image, in: bookDir) }
+    let custom = bookDir.appendingPathComponent("custom-cover.jpg")
+    if fm.fileExists(atPath: custom.path) {
+        let imageDir = epub.appendingPathComponent("images")
+        try fm.createDirectory(at: imageDir, withIntermediateDirectories: true)
+        try fm.copyItem(at: custom, to: imageDir.appendingPathComponent("cover.jpg"))
+        manifest = "<item id=\"cover-image\" href=\"images/cover.jpg\" media-type=\"image/jpeg\" properties=\"cover-image\"/>"
+        coverMeta = "<meta name=\"cover\" content=\"cover-image\"/>"
+    }
+    for (index, section) in sections.enumerated() {
+        let name = String(format: "section-%03d", index + 1)
+        let label = section.heading ?? title
+        let part = section.part.map { "<p>\(html($0))</p>" } ?? ""
+        let heading = section.heading.map { "<h2>\(html($0))</h2>" } ?? ""
+        let body = "<section>\(part)\(heading)\(section.paragraphs.map { "<p>\(html($0))</p>" }.joined())</section>"
+        try page(label, styles: "../styles/stylesheet.css", body: body)
+            .write(to: textDir.appendingPathComponent("\(name).xhtml"), atomically: true, encoding: .utf8)
+        toc += "<li><a href=\"text/\(name).xhtml\">\(html(label))</a></li>"
+        manifest += "<item id=\"\(name)\" href=\"text/\(name).xhtml\" media-type=\"application/xhtml+xml\"/>"
+        spine += "<itemref idref=\"\(name)\"/>"
+    }
+    try page("Contents", styles: "styles/stylesheet.css", body: "<nav epub:type=\"toc\"><h1>Contents</h1><ol>\(toc)</ol></nav>")
+        .write(to: epub.appendingPathComponent("nav.xhtml"), atomically: true, encoding: .utf8)
+    try stylesheet().write(to: styleDir.appendingPathComponent("stylesheet.css"), atomically: true, encoding: .utf8)
+    let creator = author.isEmpty ? "" : "<dc:creator>\(html(author))</dc:creator>"
+    let opf = """
+    <?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id" xml:lang="\(language)"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="pub-id">urn:uuid:\(UUID().uuidString.lowercased())</dc:identifier><dc:title>\(html(title))</dc:title>\(creator)<dc:language>\(language)</dc:language><meta property="dcterms:modified">\(isoNow())</meta><meta property="schema:accessMode">textual</meta><meta property="schema:accessModeSufficient">textual</meta><meta property="schema:accessibilityFeature">readingOrder</meta><meta property="schema:accessibilityFeature">structuralNavigation</meta><meta property="schema:accessibilityFeature">displayTransformability</meta>\(coverMeta)</metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\(manifest)<item id="css" href="styles/stylesheet.css" media-type="text/css"/></manifest><spine>\(spine)</spine></package>
+    """
+    try opf.write(to: epub.appendingPathComponent("package.opf"), atomically: true, encoding: .utf8)
+    let epubURL = bookDir.appendingPathComponent("\(stem).epub")
+    if fm.fileExists(atPath: epubURL.path) { try fm.removeItem(at: epubURL) }
+    try run("/usr/bin/zip", ["-X0", epubURL.path, "mimetype"], cwd: stage)
+    try run("/usr/bin/zip", ["-Xr9D", epubURL.path, "META-INF", "EPUB"], cwd: stage)
+    try run("/usr/bin/unzip", ["-t", epubURL.path], cwd: bookDir)
+    let validation = validateEPUB(epubURL)
+    try validation.write(to: bookDir.appendingPathComponent("\(stem).validation.txt"), atomically: true, encoding: .utf8)
+    try fm.removeItem(at: stage)
+    print("  \(sections.count) sections: \(sections.map { $0.heading ?? "(front matter)" }.joined(separator: " | "))")
+    print("Created \(epubURL.path)")
+    print(validation.trimmingCharacters(in: .whitespacesAndNewlines))
+    return bookDir
+}
+
+func rebuild(_ jsonURL: URL, options: Options) throws {
+    var draft = try JSONDecoder().decode(BookDraft.self, from: Data(contentsOf: jsonURL))
+    let bookDir = jsonURL.deletingLastPathComponent()
+    if let cover = options.cover { draft.cover = cover }
+    if let page = options.coverPage { draft.coverPage = page }
+    if options.coverTrim { draft.coverTrim = true }
+    // Asking for a page or side again means dropping an earlier custom picture.
+    if options.cover != nil || options.coverPage != nil || options.coverTrim {
+        try? FileManager.default.removeItem(at: bookDir.appendingPathComponent("custom-cover.jpg"))
+    }
+    if let image = options.coverImage { try saveCustomCover(image, in: bookDir) }
     try buildOutputs(draft: draft, jsonURL: jsonURL, bookDir: jsonURL.deletingLastPathComponent())
 }
 
 do {
     let options = try parseOptions()
-    if let rebuildURL = options.rebuild { try rebuild(rebuildURL) }
+    if let rebuildURL = options.rebuild { try rebuild(rebuildURL, options: options) }
+    else if let root = options.coverSheet { try coverSheet(root) }
     else {
         try FileManager.default.createDirectory(at: options.output, withIntermediateDirectories: true)
-        let files = try pdfFiles(from: options.inputs, recursive: options.recursive)
-        guard !files.isEmpty else { throw ToolFailure.message("No PDF files found") }
+        let files = try bookFiles(from: options.inputs, recursive: options.recursive, word: options.word)
+        guard !files.isEmpty else { throw ToolFailure.message(options.word ? "No Word files found" : "No PDF files found (use --word for Word files)") }
+        if options.coverImage != nil && files.count > 1 { throw ToolFailure.message("--cover-image can only be used with one book") }
         var failures = 0
         for file in files {
-            do { _ = try process(file, options: options) }
+            do {
+                if wordExtensions.contains(file.pathExtension.lowercased()) { _ = try processWord(file, options: options) }
+                else { _ = try process(file, options: options) }
+            }
             catch { failures += 1; fputs("Failed \(file.lastPathComponent): \(error.localizedDescription)\n", stderr) }
         }
         if failures > 0 { exit(1) }

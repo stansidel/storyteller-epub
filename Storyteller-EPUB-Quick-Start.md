@@ -51,6 +51,48 @@ Convert every PDF in a folder:
 
 Add `--recursive` to include PDFs in subfolders. Add `--language fr-FR`, `de-DE`, or another Apple Vision language code for non-English books.
 
+## Title and author
+
+Name a PDF or Word file `Author - Title` to set both. The name is split at the first ` - `, and a trailing note in parentheses is ignored. This takes priority over PDF metadata; `--title` and `--author` override it. Other PDF names use the PDF metadata, with the file name as the title if there is none.
+
+## Covers
+
+The cover comes from the first PDF page. If that page is wider than it is tall (an opened-out cover), the script uses the half with less text, or the half that is not blank. If it picks wrongly, rebuild with the side you want; this keeps your OCR corrections:
+
+```bash
+~/.codex/skills/storyteller-epub/scripts/storyteller-epub \
+  --cover left --rebuild "/path/to/book.ocr.json"
+```
+
+`--cover` accepts `auto`, `left`, `right` or `full` (the whole page), and also works when converting.
+
+### Checking and replacing covers
+
+The script warns about a cover that looks like a text page, has blank margins or is small. These checks run locally. To see every cover at once:
+
+```bash
+~/.codex/skills/storyteller-epub/scripts/storyteller-epub --cover-sheet "$HOME/Documents/Converted Books"
+```
+
+This writes `covers.jpg` in that folder. Fix a book with `--rebuild` plus `--cover-trim`, `--cover-page N` or `--cover-image picture.jpg`. A Word book has a cover only if you convert it with `--cover-image`.
+
+## Word files
+
+Pass a `.doc` or `.docx` file to build an EPUB from its text. No OCR is involved.
+
+```bash
+~/.codex/skills/storyteller-epub/scripts/storyteller-epub \
+  --output "$HOME/Documents/Converted Books" \
+  "/path/to/Author - Title.doc"
+```
+
+To convert every Word file in a folder and its subfolders, add `--word --recursive`. Without `--word`, a folder input takes only PDFs.
+
+- Without an `Author - Title` file name, a matching `Author - Title` folder name is used. Otherwise the title is the file name. Word's own title and author properties are ignored.
+- Lines such as `Introduction`, `Chapter 1 ...` and `Activities` start new chapters. `Part One` is kept above the chapter that follows it.
+- Only text is kept: images and italics are dropped. There is no cover unless you pass `--cover-image`.
+- Each book gets `<book>.epub` and `<book>.validation.txt`. There is no review page or OCR JSON; to correct the text, edit the Word file and run the command again.
+
 ## Output for each book
 
 - `<book>.epub` - reflowable EPUB for Storyteller.

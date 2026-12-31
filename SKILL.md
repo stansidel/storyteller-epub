@@ -1,6 +1,6 @@
 ---
 name: storyteller-epub
-description: Convert scanned or image-based PDFs into reflowable, text-based EPUBs for Storyteller audiobook alignment, then review OCR warnings and repair uncertain passages. Use for single books or PDF batches on macOS. Do not use for fixed-layout facsimile EPUBs.
+description: Convert Word files (.doc, .docx), or scanned or image-based PDFs, into reflowable, text-based EPUBs for Storyteller audiobook alignment, then review OCR warnings and repair uncertain passages. Use for single books or PDF batches on macOS. Do not use for fixed-layout facsimile EPUBs.
 ---
 
 # Storyteller EPUB
@@ -17,7 +17,29 @@ scripts/storyteller-epub --output <output-directory> <pdf-or-directory> [...]
 
 The default OCR language is British English. Add `--language <Vision-language-code>` for another language. Use `--prefer-native-text` only when the PDF already contains clean, correctly ordered text.
 
+A file named `Author - Title` sets the title and author, ahead of PDF metadata; `--title` and `--author` override it.
+
+If the first page is a two-page cover spread, the script picks the front half. Check the cover, and pass `--cover left|right|full` (also with `--rebuild`) if it is wrong.
+
 Each book receives its own output folder containing the EPUB, editable OCR JSON, review report, and page images.
+
+## Word files
+
+```bash
+scripts/storyteller-epub --output <output-directory> <file.doc|file.docx> [...]
+scripts/storyteller-epub --word --recursive --output <output-directory> <directory>
+```
+
+No OCR or review step applies. Check the printed section list against the book's chapters, and check the title and author, which come from an `Author - Title` file or folder name. Images and italics are not kept.
+
+## Covers
+
+Keep token use low:
+
+1. Run `scripts/storyteller-epub --cover-sheet <output-directory>`. View the single `covers.jpg` once. Do not open pages or covers one by one unless the sheet shows a problem.
+2. Fix from the source first: `--rebuild <book.ocr.json>` with `--cover left|right|full`, `--cover-trim` or `--cover-page N`.
+3. Only if the PDF holds no usable cover (or it is covered in stickers or damaged), search the web for that edition by title, author and series, with one search per book. Show the user the candidate and its source, and ask before downloading. Then apply it with `--cover-image`.
+4. Rebuild, then check only the changed books.
 
 ## Review
 
